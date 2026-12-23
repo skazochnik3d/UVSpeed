@@ -1,0 +1,22 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          grep -q "^VERSION = '${TAG#v}'" UVSpeed.py || { echo "VERSION in UVSpeed.py does not match $TAG"; exit 1; }
+          git fetch --tags --force  # checkout drops the annotation that holds the notes
+          mkdir -p build/UVSpeed
+          cp UVSpeed.py install_UVSpeed.py build/UVSpeed/
+          cp README.md build/UVSpeed/README.txt
+          (cd build && zip -r "../UVSpeed-${TAG#v}.zip" UVSpeed)
+          gh release create "$TAG" UVSpeed.py "UVSpeed-${TAG#v}.zip" --verify-tag --title "UVSpeed ${TAG#v}" --notes "$(git tag -l --format='%(contents)' "$TAG")"
