@@ -10,6 +10,7 @@ algorithm without touching the rest of the plugin.
 faces hidden in the UV editor are neither drawn nor picked by the marquee.
 2.2.3: the tile outline of Packing is drawn in that frame too.
 2.3.0: new versions are offered from GitHub releases.
+2.3.1: the check no longer depends on the GitHub API request limit.
 
 """
 import gc
@@ -31,7 +32,7 @@ from PySide6.QtCore import QRectF, QPoint, QPointF, QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QWidget, QApplication, QMessageBox
 import shiboken6
 
-VERSION = '2.3.0'  # The release workflow and the updater look for this exact line.
+VERSION = '2.3.1'  # The release workflow and the updater look for this exact line.
 
 
 def maya_useNewAPI():
@@ -1981,7 +1982,7 @@ class Updates:
 
     @staticmethod
     def key(version):
-        match = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', version)
+        match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', version)
         if not match:
             raise ValueError('unexpected version ' + repr(version))
         return tuple(map(int, match.groups()))
@@ -1996,14 +1997,13 @@ class Updates:
         return data
 
     def fetch(self):
-        info = json.loads(self.read('https://api.github.com/repos/%s/releases/latest' % self.repo))
-        tag = info['tag_name']
-        self.key(tag)
-        digest = next(a.get('digest') or '' for a in info['assets'] if a['name'] == 'UVSpeed.py')
-        if not re.fullmatch('sha256:[0-9a-f]{64}', digest):
+        # Not api.github.com: it allows 60 anonymous requests an hour per address, shared by a whole office.
+        info = json.loads(self.read('https://github.com/%s/releases/latest/download/update.json' % self.repo))
+        self.key(info['version'])
+        if not re.fullmatch('[0-9a-f]{64}', info['sha256']):
             raise ValueError('the release has no SHA-256')
-        return {'version': tag.removeprefix('v'), 'sha256': digest[7:], 'notes': (info.get('body') or '')[:1500],
-                'url': 'https://github.com/%s/releases/download/%s/UVSpeed.py' % (self.repo, tag)}
+        return {'version': info['version'], 'sha256': info['sha256'], 'notes': info['notes'][:1500],
+                'url': 'https://github.com/%s/releases/download/v%s/UVSpeed.py' % (self.repo, info['version'])}
 
     def download(self, release):
         data = self.read(release['url'])

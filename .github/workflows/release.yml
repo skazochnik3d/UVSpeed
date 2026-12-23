@@ -19,4 +19,7 @@ jobs:
           cp UVSpeed.py install_UVSpeed.py build/UVSpeed/
           cp README.md build/UVSpeed/README.txt
           (cd build && zip -r "../UVSpeed-${TAG#v}.zip" UVSpeed)
-          gh release create "$TAG" UVSpeed.py "UVSpeed-${TAG#v}.zip" --verify-tag --title "UVSpeed ${TAG#v}" --notes "$(git tag -l --format='%(contents)' "$TAG")"
+          NOTES="$(git tag -l --format='%(contents)' "$TAG")"
+          jq -n --arg version "${TAG#v}" --arg sha256 "$(sha256sum UVSpeed.py | cut -d' ' -f1)" \
+            --arg notes "$NOTES" '$ARGS.named' > update.json  # what the plug-in reads
+          gh release create "$TAG" UVSpeed.py update.json "UVSpeed-${TAG#v}.zip" --verify-tag --title "UVSpeed ${TAG#v}" --notes "$NOTES"

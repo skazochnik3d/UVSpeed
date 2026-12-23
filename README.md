@@ -25,8 +25,8 @@ Windows > Settings/Preferences > Plug-in Manager: снимите Loaded и Auto 
 2. Поставьте тег с описанием изменений и отправьте его:
 
 ```
-git tag -a v2.3.1 -m "Что изменилось"
-git push origin main v2.3.1
+git tag -a v2.3.2 -m "Что изменилось"
+git push origin main v2.3.2
 ```
 
 GitHub Actions соберёт архив и опубликует релиз. Описание из тега увидят пользователи в окне обновления.
