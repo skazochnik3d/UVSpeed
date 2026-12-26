@@ -11,8 +11,22 @@ faces hidden in the UV editor are neither drawn nor picked by the marquee.
 2.2.3: the tile outline of Packing is drawn in that frame too.
 2.3.0: new versions are offered from GitHub releases.
 2.3.1: the check no longer depends on the GitHub API request limit.
+2.4.0: a click in the UV Editor goes straight to Maya and only the marquee rectangle is drawn here;
+shell counts are cached for faces too; marquee and GPU data are rebuilt faster after UV edits.
+optionVars that restore 2.3.1: viewFlowMarqueeGateAtPress=0, viewFlowDisableMarqueePrecheck=1,
+viewFlowDisableShellStatsPolygon=1, viewFlowDisableMarqueeRebind=1, viewFlowDisableGPUArrayPack=1,
+viewWNormalizeSelection=0 (the faster first Move of one large shell).
+Off by default: viewFlowDiagnostics=1 writes UVSpeed-diagnostics.jsonl to the temporary folder.
+2.6.0: UVSpeed menu > GPU Move (W + MMB), viewWGPUDrag=1.
+2.8.0: color-managed texture and UV display settings during GPU W.
+2.7.0: shared multi-mesh UV snapshot for plain Q clicks and GPU W.
+2.6.1: drag the W centre or U/V arrows with LMB in the same preview mode.
+2.5.0: exact layout snapshots shared by Move and Toolkit, public Maya API bulk reads.
+viewFlowDisableIndexCache=1 restores 2.4 reads and invalidation.
+viewFlowDisableStatsReuse=1 disables count reuse across UV edits only.
 
 """
+import copy
 import gc
 import hashlib
 import json
@@ -22,8 +36,9 @@ import re
 import shutil
 import struct
 import sys
+import tempfile
 import threading
-from time import perf_counter
+from time import perf_counter, strftime
 
 from maya import cmds, utils
 from maya.api import OpenMaya as om
@@ -32,7 +47,7 @@ from PySide6.QtCore import QRectF, QPoint, QPointF, QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QWidget, QApplication, QMessageBox
 import shiboken6
 
-VERSION = '2.3.1'  # The release workflow and the updater look for this exact line.
+VERSION = '2.8.2'  # The release workflow and the updater look for this exact line.
 
 
 def maya_useNewAPI():
@@ -44,6 +59,57 @@ _exit_callback = None
 E = QEvent.Type
 B = Qt.MouseButton
 K = Qt.KeyboardModifier
+
+
+def option(name, default=0):
+    return cmds.optionVar(q=name) if cmds.optionVar(exists=name) else default
+
+
+def int_array(values):
+    """MIntArray as a read-only NumPy array. np.asarray converts it element by element, 1.5 times slower."""
+    import numpy as np
+    return np.frombuffer(struct.pack('<%di' % len(values), *values), np.int32)
+
+
+def uv_edges(ids, nxt, labels, np):
+    """Every undirected UV edge once as a pair of UV ids, sorted by shell, and whether it is a UV border."""
+    keys = np.minimum(ids, nxt).astype(np.uint64) << np.uint64(32)
+    keys |= np.maximum(ids, nxt).astype(np.uint64)
+    keys.sort()
+    keep = np.r_[True, keys[1:] != keys[:-1]]
+    border = np.diff(np.r_[np.flatnonzero(keep), len(keys)]) == 1
+    keys = keys[keep]
+    pairs = np.column_stack((keys >> np.uint64(32), keys & np.uint64(0xffffffff))).astype(np.int32)
+    order = np.argsort(labels[pairs[:,0]], kind='stable')
+    return pairs[order], border[order]
+
+
+def shell_starts(labels, size, np):
+    """First row of every shell, and the end, in rows that are sorted by shell."""
+    return np.searchsorted(labels, np.arange(size+1))
+
+
+def split_shells(rows, start, chosen, np):
+    """(rows of the chosen shells, all others) as lists of slices: a drag copies, it does not search."""
+    cuts = start[np.flatnonzero(np.diff(np.r_[False, chosen, False].astype(np.int8)))].tolist()
+    inside = [rows[i:j] for i, j in zip(cuts[::2], cuts[1::2])]
+    return inside, [rows[i:j] for i, j in zip([0]+cuts[1::2], cuts[::2]+[len(rows)])]
+
+
+def uv_points(mesh, np):
+    """UV coordinates of the current set as an (n, 2) float array."""
+    return np.column_stack([np.frombuffer(struct.pack('<%df' % len(a), *a), '<f4') for a in mesh.getUVs()])
+
+
+def diagnose(kind, **data):
+    """One line per finished action, never per mouse move."""
+    if not option('viewFlowDiagnostics'):
+        return
+    try:
+        with open(os.path.join(tempfile.gettempdir(), 'UVSpeed-diagnostics.jsonl'), 'a', encoding='utf-8') as file:
+            file.write(json.dumps({'time': strftime('%H:%M:%S'), 'kind': kind, **data}) + '\n')
+    except OSError:
+        pass
 
 
 class NudgeGate(om.MPxCommand):
@@ -177,13 +243,76 @@ class ToolkitMove:
         self.original = None
 
 
+class UVIndexCache:
+    """One immutable snapshot for the last large mesh, shared on Maya's UI thread."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.owner = self.snapshot = self.buffer = None
+        self.capacity = 0
+
+    def _bytes(self, array, api):
+        # MIntArray.get copies into a caller-owned int[] via the public Maya API.
+        # Never borrow storage from a Python wrapper or keep a pointer to the array.
+        n = array.length()
+        if not n:
+            return b''
+        if n > self.capacity:
+            buf = api.MScriptUtil()
+            buf.createFromList([0] * n, n)
+            self.buffer, self.capacity = buf, n
+        dest = self.buffer.asIntPtr()
+        array.get(dest)
+        return _ct.string_at(int(dest), 4 * n)
+
+    def read(self, path, mesh):
+        """Verify UV assignment AND polygon connectivity, even on a clean node."""
+        if (option('viewFlowDisableIndexCache') or path.isInstanced()
+                or mesh.numFaceVertices > 4000000 or mesh.numPolygons > 4000000):
+            return None
+        try:
+            from maya import OpenMaya as api
+            selection = api.MSelectionList()
+            name = path.fullPathName()
+            selection.add(name)
+            legacy_path = api.MDagPath()
+            selection.getDagPath(0, legacy_path)
+            if selection.length() != 1 or legacy_path.fullPathName() != name:
+                return None
+            source = api.MFnMesh(legacy_path)
+            uvset = mesh.currentUVSetName()
+            if source.currentUVSetName() != uvset:
+                return None
+            counts, ids = api.MIntArray(), api.MIntArray()
+            source.getAssignedUVs(counts, ids)
+            indices = self._bytes(ids, api)
+            faces = self._bytes(counts, api)
+            source.getVertices(counts, ids)
+            layout = (faces, indices, self._bytes(counts, api), self._bytes(ids, api),
+                      uvset, mesh.numUVs(), mesh.numVertices)
+            node = path.node()
+            if (self.owner is not None and self.owner.isValid()
+                    and self.owner.object() == node and layout == self.snapshot):
+                return self.snapshot
+            self.owner = om.MObjectHandle(node)
+            self.snapshot = layout
+            return layout
+        except Exception:
+            self.clear()
+            return None
+
+
 class ShellStats:
     """Memoize UV Toolkit's count for one mesh, with exact component equality."""
     proc = 'uvTkUpdateSelectionCompInfo'
     digest = '2f9b7d3a816387e45d645d5f29747725b1ecd7e973515bc1d29b86ee3784ccae'
     limit = 4000000
 
-    def __init__(self):
+    def __init__(self, cache=None):
+        self.cache = cache
+        self.layout = None
+        self.pending = False
         self.entries = []
         self.handle = self.callback = self.original = None
         self.checked = False
@@ -227,9 +356,14 @@ class ShellStats:
     def dirty(self, node, plug, *_):
         if self.entries and plug.partialName(useLongNames=True, useFullAttributePath=True).split('[')[0] in (
                 'uvSet', 'currentUVSet', 'inMesh', 'outMesh', 'worldMesh', 'cachedInMesh'):
-            self.entries.clear()
+            if self.layout is not None:
+                self.pending = True
+            else:
+                self.entries.clear()
 
     def clear(self):
+        self.layout = None
+        self.pending = False
         self.entries.clear()
         if self.callback is not None:
             try:
@@ -251,8 +385,10 @@ class ShellStats:
         if selection.length() != 1:
             return -1
         path, obj = selection.getComponent(0)
-        if (obj.apiType() != om.MFn.kMeshMapComponent or not path.node().hasFn(om.MFn.kMesh)
-                or path.isInstanced()):
+        kind = obj.apiType()  # A shell picked in Maya 2027 is a face component.
+        if (kind != om.MFn.kMeshMapComponent and
+                (kind != om.MFn.kMeshPolygonComponent or option('viewFlowDisableShellStatsPolygon'))
+                or not path.node().hasFn(om.MFn.kMesh) or path.isInstanced()):
             return -1
         comp = om.MFnSingleIndexedComponent(obj)
         size = comp.elementCount
@@ -266,17 +402,29 @@ class ShellStats:
             self.callback = om.MNodeMessage.addNodeDirtyPlugCallback(node, self.dirty)
             self.handle = om.MObjectHandle(node)
         mesh = om.MFnMesh(path)
-        signature = (mesh.currentUVSetName(), mesh.numUVs(), mesh.numPolygons, size)
+        reuse = (self.cache is not None and size >= 5000 and
+                 not option('viewFlowDisableStatsReuse') and not option('viewFlowDisableIndexCache'))
+        if self.pending or (reuse and self.layout is None):
+            # A coordinate-only edit preserves counts. Discard every cached count
+            # when a seam, UV assignment, set or polygon changed, even at equal size.
+            layout = self.cache.read(path, mesh) if reuse else None
+            if layout is None or layout is not self.layout:
+                self.entries.clear()
+            self.layout, self.pending = layout, False
+        signature = (kind, mesh.currentUVSetName(), mesh.numUVs(), mesh.numPolygons, mesh.numFaceVertices, size)
         for i, (key, saved, total) in enumerate(self.entries):
             if signature == key and comp.isEqual(saved):
                 self.entries.insert(0, self.entries.pop(i))
                 self.hits += 1
                 return total
         self.misses += 1
+        clock = perf_counter()
         total = len(cmds.polyEvaluate(activeUVShells=True) or [])
+        diagnose('shell count', component=obj.apiTypeStr, items=size, hits=self.hits, misses=self.misses,
+                 count_ms=round((perf_counter() - clock) * 1000, 1))
         # Maya may reuse the live component. Keep a private copy for equality checks.
         snapshot = om.MFnSingleIndexedComponent()
-        saved = snapshot.create(om.MFn.kMeshMapComponent)
+        saved = snapshot.create(kind)
         snapshot.addElements(comp.getElements())
         self.entries.insert(0, (signature, saved, total))
         while len(self.entries) > 32 or sum(e[0][-1] for e in self.entries) > self.limit:
@@ -452,37 +600,79 @@ from PySide6.QtOpenGL import QOpenGLWindow, QOpenGLBuffer, QOpenGLShaderProgram,
 
 
 class UVPort:
+    """Camera of the UV Editor. Maya offers no command for it.
+
+    The view object is recognised by its class name, which the compiler stores beside the method
+    table. Unlike addresses, it stays the same when an update of Maya 2027 rebuilds the libraries.
+    """
+    NAME = b'.?AV?$TiiView_generic@TTrgbaPoint32@@@@\0'
     library = None
-    checked = False
+    table = None
+    checked = warned = False
+
+    @classmethod
+    def peek(cls, address, layout):
+        """Unpack memory of this process, or None if it is not mapped: a wrong guess must not crash Maya."""
+        data = _ct.create_string_buffer(struct.calcsize(layout))
+        if address and cls.memory(_ct.c_void_p(-1), address, data, len(data), None):
+            return struct.unpack(layout, data.raw)
+
+    @classmethod
+    def load(cls):
+        """Find the two camera functions of ImageUI by name."""
+        import os
+        if os.name != 'nt' or om.MGlobal.apiVersion() // 10000 != 2027:
+            return
+        library = _ct.WinDLL(os.path.join(os.environ['MAYA_LOCATION'], 'bin', 'ImageUI.dll'))
+        cls.read = getattr(library, '?getView@?$TiiView_generic@TTrgbaPoint32@@@@QEAAXAEAVTdblRect@@@Z')
+        cls.write = getattr(library, '?view@?$TiiView_generic@TTrgbaPoint32@@@@QEAAXAEBVTdblRect@@@Z')
+        for fn in (cls.read, cls.write):
+            fn.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_double)]
+            fn.restype = None
+        cls.memory = _ct.WinDLL('kernel32').ReadProcessMemory
+        cls.memory.argtypes = [_ct.c_void_p, _ct.c_void_p, _ct.c_void_p, _ct.c_size_t, _ct.c_void_p]
+        cls.library = library
+
+    @classmethod
+    def known(cls, table):
+        """Is this the method table of the view class itself, inside ImageUI?"""
+        base = cls.library._handle
+        locator = (cls.peek(table - 8, '<Q') or (0,))[0]  # MSVC x64 type information.
+        found = cls.peek(locator, '<6I')
+        if not found or found[0] != 1 or found[1] or base + found[5] != locator:
+            return False
+        return cls.peek(base + found[3] + 16, '<%ds' % len(cls.NAME)) == (cls.NAME,)
 
     @classmethod
     def find(cls, widget):
+        if widget.metaObject().className() != 'QmayaGLWidget':
+            return None
         if not cls.checked:
             cls.checked = True
-            import hashlib, os
-            from pathlib import Path
-            if os.name != 'nt':
-                return None
-            for name, digest in (
-                    ('3dGraphics.dll', '6f03fd01cbd68fba7c3b1fd7aaaf83e2870d8ed7d16ee74d39b4105955ec78de'),
-                    ('ImageUI.dll', 'a5cce6b21af9252ab04e3b3839e0f8d43693c85eb9832a6d2d898c072ccbde4d')):
-                path = Path(os.environ['MAYA_LOCATION']) / 'bin' / name
-                if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                    return None
-                loaded = _ct.WinDLL(str(path))
-            cls.read = getattr(loaded, '?getView@?$TiiView_generic@TTrgbaPoint32@@@@QEAAXAEAVTdblRect@@@Z')
-            cls.write = getattr(loaded, '?view@?$TiiView_generic@TTrgbaPoint32@@@@QEAAXAEBVTdblRect@@@Z')
-            for fn in (cls.read, cls.write):
-                fn.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_double)]
-                fn.restype = None
-            cls.library = loaded
-        if not cls.library or widget.metaObject().className() != 'QmayaGLWidget':
+            try:
+                cls.load()
+            except (AttributeError, OSError):
+                pass
+            if not cls.library:
+                cls.warn()
+        if not cls.library:
             return None
-        # QmayaGLWidget::mouseMoveEvent and TiiView_generic<TrgbaPoint32> constructor.
-        ptr = _ct.c_void_p.from_address
-        obj = ptr(shiboken6.getCppPointer(widget)[0] + 0x30).value
-        if obj and ptr(obj).value == cls.library._handle + 0x16fa28:
+        # QmayaGLWidget keeps its view here.
+        obj = (cls.peek(shiboken6.getCppPointer(widget)[0] + 0x30, '<Q') or (0,))[0]
+        table = (cls.peek(obj, '<Q') or (0,))[0]
+        if table and table == cls.table:
             return obj
+        if obj and cls.table is None:
+            if cls.known(table):
+                cls.table = table
+                return obj
+            cls.warn()
+
+    @classmethod
+    def warn(cls):
+        if not cls.warned:
+            cls.warned = True
+            om.MGlobal.displayWarning('UVSpeed: this Maya build is not supported yet, UV Editor acceleration is off.')
 
     @classmethod
     def bounds(cls, widget):
@@ -619,13 +809,13 @@ class ShellLayer:
             self.view.installEventFilter(overlay)
 
 
-def isolated(panel):
+def isolated(panel, unknown=False):
     """The UV editor shows only the faces of displayFacesWithGroupId."""
     try:
-        return bool(cmds.textureWindow(panel, exists=True)
-                    and cmds.textureWindow(panel, q=True, useFaceGroup=True))
+        return (bool(cmds.textureWindow(panel, q=True, useFaceGroup=True))
+                if cmds.textureWindow(panel, exists=True) else unknown)
     except RuntimeError:
-        return False
+        return unknown
 
 
 def shown_faces(path, mesh, np):
@@ -842,10 +1032,12 @@ class GPUView:
 
     def build(self, selection):
         import numpy as np
+        clock = perf_counter()
         self.clear_nodes()
         lines, points = [], []
         vertices = 0
         self.isolated = isolated(self.panel)
+        pack = not option('viewFlowDisableGPUArrayPack')
         for path, obj in self.mesh_items(selection):
             if path.isInstanced() or (obj is not None and obj.apiType() != om.MFn.kMeshMapComponent):
                 return False
@@ -865,8 +1057,11 @@ class GPUView:
                     a[:,2] = 1
                 else:
                     a[np.asarray(comp.getElements(),dtype=np.int32),2] = 1
-            ids = np.asarray(indices,dtype=np.int32)
-            sizes = np.asarray(counts,dtype=np.int32)
+            if pack:
+                ids, sizes = int_array(indices), int_array(counts)
+            else:
+                ids = np.asarray(indices,dtype=np.int32)
+                sizes = np.asarray(counts,dtype=np.int32)
             sizes = sizes[sizes>0]
             ends = sizes.cumsum()
             other = np.roll(ids,-1)
@@ -894,6 +1089,7 @@ class GPUView:
         self.data = np.concatenate(lines+points).tobytes()
         self.generation += 1
         self.valid = True
+        diagnose('GPU data', bytes=len(self.data), elapsed_ms=round((perf_counter() - clock) * 1000, 1))
         return True
 
     def begin(self, event, layer=None):
@@ -1106,12 +1302,26 @@ class ShellIndex:
         self.u, self.v, self.counts, self.ids, self.nxt = u, v, counts, ids, nxt
         self.shells = self.all_shells[ids]
         self.starts = starts
-        face_x, face_y = u[ids], v[ids]
+        self.node = None
+        self._measure()
+
+    def _measure(self):
+        """Everything that depends on UV coordinates."""
+        face_x, face_y = self.u[self.ids], self.v[self.ids]
         self.bounds = (float(face_x.min()), float(face_x.max()),
                        float(face_y.min()), float(face_y.max()))
         self._shell_bounds = None
         self._legacy = None
         self._edges = None
+
+    def moved(self, u, v, raw):
+        """The same UV layout with other coordinates. A new object, so the old batch is never reused."""
+        new = copy.copy(self)
+        new.u, new.v = u, v
+        new.arrays = u, v, self.counts, self.ids
+        new.raw = raw[:2] + self.raw[2:]
+        new._measure()
+        return new
 
     def _ensure_shell_bounds(self, np):
         if self._shell_bounds is not None:
@@ -1245,11 +1455,329 @@ class ShellIndex:
         return self._pick_legacy(rect, eps, np)
 
 
+class MultiMeshUV:
+    """Idle-built UV snapshot shared by Q picking and the static W background."""
+    def __init__(self, owner):
+        self.owner = owner
+        self.timer = QTimer(owner)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.step)
+        self.callbacks = []
+        self.paths = []
+        self.items = []
+        self.dirty = set()
+        self.clicks = 0
+        self.decisions = {}
+        self.learn = QTimer(owner)
+        self.learn.setSingleShot(True)
+        self.learn.timeout.connect(self.remember)
+        self.pending = None
+        self.last_error = ''
+        self.ready = False
+        self.failed = False
+        self.boxes = self.batch = None  # The meshes of the index joined into one, see combine().
+        self.stale = False
+        self.version = 0  # Changes with any indexed UV, so a drag can tell its snapshot is still current.
+
+    def clear(self):
+        self.timer.stop()
+        self.learn.stop()
+        self.decisions.clear()
+        self.pending = None
+        self.ready = self.failed = False
+        for cb in self.callbacks:
+            try:
+                om.MMessage.removeCallback(cb)
+            except RuntimeError:
+                pass
+        self.callbacks.clear()
+        self.paths.clear()
+        self.items.clear()
+        self.dirty.clear()
+        self.boxes = self.batch = None
+        self.stale = False
+        self.version += 1
+
+    def matches(self, h):
+        return (self.ready and len(self.paths) == h.length() and
+                all(h.getDagPath(i) == path and path.isValid() and path.isVisible()
+                    for i,path in enumerate(self.paths)))
+
+    def schedule(self):
+        if self.timer.isActive() or self.owner.gpu_move.active:
+            return
+        try:
+            h = om.MGlobal.getHiliteList()
+            # Q picks from it for 100 meshes and more, the GPU move needs it for any group of meshes.
+            least = 2 if option(GPUMove.OPTION) else 100
+            if (not self.owner.view.isVisible() or not least <= h.length() <= 5000
+                    or not cmds.selectMode(q=True, component=True)
+                    or not cmds.selectType(q=True, meshUVShell=True)
+                    or option('viewFlowDisableMultiMesh')):
+                if self.paths:
+                    self.clear()
+                return
+            if len(self.paths) == h.length() and all(
+                    h.getDagPath(i) == path for i,path in enumerate(self.paths)):
+                if self.dirty and not self.failed:
+                    self.timer.start(1)
+                return
+            self.clear()
+            self.last_error = ""
+            self.paths = [h.getDagPath(i) for i in range(h.length())]
+            self.cost = 0
+            self.timer.start(1)
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.clear()
+
+    def changed(self, node, i):
+        self.dirty.add(i)
+
+    @staticmethod
+    def raw(mesh):
+        return tuple(struct.pack('<%d%s' % (len(arr),fmt), *arr)
+                     for arr,fmt in zip((*mesh.getUVs(),*mesh.getAssignedUVs()), 'ffii'))
+
+    def read(self, i, np):
+        path = om.MDagPath(self.paths[i])
+        if path.node().hasFn(om.MFn.kTransform):
+            if path.numberOfShapesDirectlyBelow() != 1:
+                raise ValueError('multiple shapes')
+            path.extendToShape()
+        if (not path.node().hasFn(om.MFn.kMesh) or path.isInstanced() or
+                path.isTemplated() or not path.isVisible()):
+            raise ValueError('unsupported mesh ' + path.partialPathName())
+        mesh = om.MFnMesh(path)
+        if mesh.isIntermediateObject or len(mesh.getUVSetNames()) != 1:
+            raise ValueError('several UV sets on ' + path.partialPathName())
+        old = self.items[i] if i < len(self.items) else None
+        if old and (not old.path.isValid() or old.path != path):
+            raise ValueError('changed shape')
+        cost = mesh.numFaceVertices + mesh.numUVs()
+        self.cost += cost - (old.cost if old else 0)
+        if self.cost > 4000000 or cost > 1000000:
+            raise ValueError('too many UVs for the index at ' + path.partialPathName())
+        raw = self.raw(mesh)
+        if old and old.raw == raw:
+            return
+        arrays = tuple(np.frombuffer(a, dtype=t) for a,t in zip(raw, ('f4','f4','i4','i4')))
+        u,v,c,ids = arrays
+        if (not len(c) or c.min()<3 or len(ids)!=mesh.numFaceVertices or not len(u)
+                or len(u)!=len(v) or ids.min()<0 or ids.max()>=len(u)
+                or not np.isfinite(u).all() or not np.isfinite(v).all()):
+            raise ValueError('invalid UVs on ' + path.partialPathName())
+        same = old is not None and raw[2:] == old.raw[2:] and len(raw[0]) == len(old.raw[0])
+        if same:
+            item = old.moved(u,v,raw)
+        else:
+            item = ShellIndex(mesh, arrays, np, raw)
+            item.path = path
+            item.labels = np.full(len(u),-1,np.int32)  # Shell of every UV, -1 for UVs no face uses.
+            item.labels[ids] = item.shells
+            item.pairs, item.rim = uv_edges(ids,item.nxt,item.labels,np)
+        item.cost = cost
+        a,b = u[ids],v[ids]
+        item.boxes = np.column_stack([fn.reduceat(coords,item.starts) for coords in (a,b)
+                                      for fn in (np.minimum,np.maximum)])
+        self.version += 1
+        if old:
+            self.items[i] = item
+            if not same:
+                self.stale = True
+            elif self.ready and not self.stale:
+                self.boxes[self.offsets[i]:self.offsets[i+1]] = item.boxes
+                b = self.batch
+                xy = b['xy'][b['uv_start'][i]:b['uv_start'][i+1]] = np.column_stack((u,v))
+                b['lines'][b['pair_start'][i]:b['pair_start'][i+1]] = xy[item.pairs].reshape(-1,4)
+                b['borders'][b['rim_start'][i]:b['rim_start'][i+1]] = xy[item.pairs[item.rim]].reshape(-1,4)
+        else:
+            self.callbacks.append(om.MNodeMessage.addNodeDirtyCallback(path.node(), self.changed, i))
+            self.items.append(item)
+
+    def combine(self,np):
+        """Join the meshes into one with common UV, face and shell numbers. A drag only masks it."""
+        items = self.items
+        def starts(sizes):
+            return np.cumsum([0]+list(sizes))
+        def join(name, first):
+            arrays = [getattr(e,name) for e in items]
+            shift = np.repeat(first[:-1],[len(a) for a in arrays])
+            return np.concatenate(arrays)+(shift if arrays[0].ndim==1 else shift[:,None])
+        uv_start,shell_start = starts(len(e.u) for e in items),starts(e.size for e in items)
+        labels = np.concatenate([e.labels for e in items])
+        shift = np.repeat(shell_start[:-1],[len(e.u) for e in items])
+        counts = np.concatenate([e.counts for e in items])
+        faces = join('faces',shell_start)
+        size = int(shell_start[-1])
+        labels = np.where(labels<0,size,labels+shift)  # Shell number `size` means unused.
+        pairs, rim = join('pairs',uv_start), np.concatenate([e.rim for e in items])
+        xy = np.column_stack([np.concatenate([getattr(e,k) for e in items]) for k in 'uv'])
+        self.offsets = starts(len(e.boxes) for e in items)
+        self.boxes = np.concatenate([e.boxes for e in items])
+        self.batch = dict(
+            xy=xy, counts=counts, starts=counts.cumsum()-counts, ids=join('ids',uv_start), faces=faces,
+            labels=labels, total=np.bincount(faces,minlength=size+1), uv_start=uv_start, face_start=self.offsets,
+            lines=xy[pairs].reshape(-1,4), borders=xy[pairs[rim]].reshape(-1,4),
+            line_shell=shell_starts(labels[pairs[:,0]],size,np),
+            border_shell=shell_starts(labels[pairs[rim,0]],size,np),
+            pair_start=starts(len(e.pairs) for e in items), rim_start=starts(np.count_nonzero(e.rim) for e in items))
+        self.numbers = {}  # Mesh node to its places in the index.
+        for i,e in enumerate(items):
+            self.numbers.setdefault(om.MObjectHandle(e.path.node()).hashCode(),[]).append(i)
+        self.stale = False
+
+    def step(self):
+        try:
+            import numpy as np
+            if self.owner.gpu_move.active or QApplication.mouseButtons() != B.NoButton:
+                self.timer.start(100)
+                return
+            end = perf_counter()+.005
+            while len(self.items)<len(self.paths) or self.dirty:
+                i = len(self.items) if len(self.items)<len(self.paths) else self.dirty.pop()
+                self.read(i, np)
+                if perf_counter()>end:
+                    self.timer.start(1)
+                    return
+            if not self.ready or self.stale:
+                self.combine(np)
+                self.ready = True
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.ready = False
+            self.failed = True
+
+    def usable(self):
+        if not self.ready or option('viewFlowDisableMultiMesh'):
+            return False
+        if len(self.dirty)>8:
+            return False
+        if self.dirty:
+            self.step_now()
+        return not self.dirty and self.matches(om.MGlobal.getHiliteList())
+
+    def step_now(self):
+        import numpy as np
+        try:
+            while self.dirty:
+                self.read(self.dirty.pop(),np)
+            if self.stale:
+                self.combine(np)
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.clear()
+
+    def problem(self):
+        """Why the index cannot serve a drag, or None. Edited meshes are read again first."""
+        if option('viewFlowDisableMultiMesh'):
+            return 'multi mesh index is switched off'
+        if self.ready and (self.dirty or self.stale):
+            self.step_now()
+        if not self.ready:
+            reason = 'index: ' + self.last_error if self.last_error else 'index not ready'
+            if self.failed:
+                self.clear()  # The mesh may have been fixed since. Try again for the next press.
+            self.schedule()
+            return reason
+        if not self.matches(om.MGlobal.getHiliteList()):
+            self.schedule()
+            return 'index not ready'
+        return None
+
+    def remember(self):
+        """Only learn a native tie-break when Maya actually returned one matching shell."""
+        import numpy as np
+        pending, self.pending = self.pending, None
+        if not pending or not self.ready:
+            return
+        key, i, hits = pending
+        try:
+            selection = om.MGlobal.getActiveSelectionList()
+            if selection.length()!=1:
+                return
+            path,obj = selection.getComponent(0)
+            item = self.items[i]
+            if path != item.path or obj.apiType()!=om.MFn.kMeshPolygonComponent:
+                return
+            picked = sorted(om.MFnSingleIndexedComponent(obj).getElements())
+            for shell in hits:
+                if picked == np.flatnonzero(item.faces==shell).tolist():
+                    if len(self.decisions)>=128:
+                        self.decisions.pop(next(iter(self.decisions)))
+                    self.decisions[key] = shell
+                    return
+        except (RuntimeError,IndexError):
+            return
+
+    def pick(self, event):
+        import numpy as np
+        if not self.usable():
+            return None
+        view = self.owner.view
+        bounds = UVPort.bounds(view)
+        if not bounds:
+            return None
+        l,b,r,t = bounds
+        dx,dy = (r-l)/view.width(), (t-b)/view.height()
+        x,y = l+dx*event.position().x(), t-dy*(event.position().y()+1)
+        pad = max(dx,dy)*max(2,cmds.selectPref(q=True,clickBoxSize=True))
+        lo,hi,bot,top = self.boxes.T
+        candidates = np.flatnonzero((lo<=x+pad)&(hi>=x-pad)&(bot<=y+pad)&(top>=y-pad))
+        candidates = np.unique(np.searchsorted(self.offsets,candidates,side='right')-1)
+        if len(candidates)>48:
+            return None
+        hit = None
+        for i in candidates:
+            e = self.items[i]
+            if (not e.path.isValid() or e.path.isTemplated() or not e.path.isVisible()
+                    or self.raw(om.MFnMesh(e.path)) != e.raw):
+                self.dirty.add(int(i))
+                return None
+            ax,ay = e.u[e.ids],e.v[e.ids]
+            bx,by = e.u[e.nxt],e.v[e.nxt]
+            # Near an edge defer to Maya, including its click-box tolerance.
+            vx,vy = bx-ax,by-ay
+            u = np.clip(((x-ax)*vx+(y-ay)*vy)/np.maximum(vx*vx+vy*vy,1e-30),0,1)
+            if np.any((ax+u*vx-x)**2+(ay+u*vy-y)**2 <= pad*pad):
+                return None
+            cross = ((ay>y)!=(by>y)) & (((x-ax)*vy < (y-ay)*vx)==(vy>0))
+            inside = np.flatnonzero(np.add.reduceat(cross,e.starts)%2)
+            if not len(inside):
+                continue
+            if hit is not None:
+                return None
+            hit = int(i),tuple(np.unique(e.faces[inside]))
+        if hit is None:
+            return None
+        i,hits = hit
+        item = self.items[i]
+        if len(hits)>1:
+            # Do not guess the draw order of coincident mirrored shells.
+            if len(candidates)!=1 or om.MGlobal.getActiveSelectionList().length():
+                return None
+            key = (i,x,y,dx,dy,pad,hits,tuple(hash(a) for a in item.raw))
+            shell = self.decisions.get(key)
+            if shell is None:
+                self.pending = key,i,hits
+                self.learn.start(0)
+                return None
+        else:
+            shell = hits[0]
+        comp = om.MFnSingleIndexedComponent()
+        obj = comp.create(om.MFn.kMeshPolygonComponent)
+        comp.addElements(np.flatnonzero(item.faces==shell).tolist())
+        found = om.MSelectionList()
+        found.add((item.path,obj))
+        return found
+
+
 class ShellMarquee:
     def __init__(self, owner):
         self.owner = owner
         self.view = owner.view
         self.press = self.move = self.box = None
+        self.passed = False  # Maya already has the press. Only the rectangle is drawn here.
         self.fast = self.native = 0
         self.fast_ordered = 0
         self.fast_unordered = 0
@@ -1302,6 +1830,7 @@ class ShellMarquee:
             om.MGlobal.displayWarning('UVSpeed marquee clear: ' +
                                       type(exc).__name__ + ': ' + str(exc))
         self._mutation_started = False
+        diagnose('marquee', path='UVSpeed', **self.stats)
         return True
 
     def eligible(self):
@@ -1441,22 +1970,37 @@ class ShellMarquee:
                 out[i] = local[st[i]:st[i+1]].tolist()
         return out
 
-    def enclosed(self):
-        clock = perf_counter()
-        hilite = om.MGlobal.getHiliteList()
+    def native_context(self, count, unknown=False):
+        """Why Maya must pick itself, or None. Checked on press and again on release."""
         # Constraints, modifiers and nonstandard display modes stay native.
-        if (hilite.length() < 100
+        if (count < 100
                 # Maya keeps the isolate set in the scene even when the filter is off.
-                or isolated(self.owner.panel)
-                or (cmds.optionVar(exists='textureWindowShaderFacesMode')
-                    and cmds.optionVar(q='textureWindowShaderFacesMode') != 0)
+                or isolated(self.owner.panel, unknown)
+                or option('textureWindowShaderFacesMode') != 0
                 or cmds.selectType(q=True, polymeshFace=True)
                 or cmds.selectType(q=True, polymeshUV=True)):
-            return self._refuse('unsupported_selection_context')
+            return 'unsupported_selection_context'
         mode = cmds.polySelectConstraint(q=True, mode=True)
         if (mode not in (0, [0], (0,))
                 or cmds.symmetricModelling(q=True,symmetry=True)):
-            return self._refuse('constraint_or_symmetry_active')
+            return 'constraint_or_symmetry_active'
+        return None
+
+    def serves(self, event):
+        """Hold a press back only when the release can be served, so Maya never gets it late or twice."""
+        if not option('viewFlowMarqueeGateAtPress', 1):
+            return True
+        hilite = om.MGlobal.getHiliteList()
+        return (event.modifiers() == K.NoModifier
+                and self.native_context(hilite.length(), True) is None
+                and all(hilite.getDagPath(i).isVisible() for i in range(hilite.length())))
+
+    def enclosed(self):
+        clock = perf_counter()
+        hilite = om.MGlobal.getHiliteList()
+        reason = self.native_context(hilite.length())
+        if reason:
+            return self._refuse(reason)
         view = self.view
         bounds = UVPort.bounds(view)
         if not bounds:
@@ -1474,14 +2018,12 @@ class ShellMarquee:
         except ImportError:
             return self._refuse('numpy_unavailable')
         eps = max(dx,dy)*0.001
-        option = 'viewFlowDisableMarqueeShellBounds'
-        shell_bounds = not (cmds.optionVar(exists=option)
-                            and cmds.optionVar(q=option))
+        shell_bounds = not option('viewFlowDisableMarqueeShellBounds')
         current = {}
         budget = 8000000
         found = om.MSelectionList()
         t_read = t_pick = t_pack = 0.0
-        built = 0
+        built = moved = 0
         picked = 0
         entries = []
         paths = []
@@ -1515,6 +2057,9 @@ class ShellMarquee:
             t0 = perf_counter()
             ua, va = mesh.getUVs()
             ca, ia = mesh.getAssignedUVs()
+            if (not option('viewFlowDisableMarqueePrecheck') and
+                    (not len(ia) or len(ia) != corners or len(ca) != mesh.numPolygons or len(ua) != len(va))):
+                return self._refuse('invalid_mesh_arrays')
             raws = (pack('<%df' % len(ua), *ua),
                     pack('<%df' % len(va), *va),
                     pack('<%di' % len(ca), *ca),
@@ -1529,9 +2074,16 @@ class ShellMarquee:
                 if (counts.min() < 3 or not np.isfinite(u).all() or
                         not np.isfinite(v).all()):
                     return self._refuse('invalid_mesh_arrays')
-                entry = ShellIndex(mesh, arrays, np, raws)
-                self.builds += 1
-                built += 1
+                if (entry is not None and raws[2:] == entry.raw[2:] and len(raws[0]) == len(entry.raw[0])
+                        and entry.node.isValid() and entry.node.object() == node
+                        and not option('viewFlowDisableMarqueeRebind')):
+                    entry = entry.moved(u, v, raws)
+                    moved += 1
+                else:
+                    entry = ShellIndex(mesh, arrays, np, raws)
+                    entry.node = om.MObjectHandle(node)
+                    self.builds += 1
+                    built += 1
             t_read += perf_counter() - t0
             current[key] = entry
             entries.append(entry)
@@ -1567,7 +2119,7 @@ class ShellMarquee:
                       'read_ms': round(t_read*1000, 3),
                       'pick_ms': round(t_pick*1000, 3),
                       'pack_ms': round(t_pack*1000, 3),
-                      'built': built, 'faces': picked,
+                      'built': built, 'moved': moved, 'faces': picked,
                       'shell_bounds': shell_bounds,
                       'hit': found.length() > 0}
         # A valid replace rectangle without hits clears the active selection.
@@ -1582,16 +2134,18 @@ class ShellMarquee:
             self.box.hide()
             self.box.deleteLater()
         self.press = self.move = self.box = None
+        self.passed = False
         self._tso_at_press = None
         self._ordered_at_press = False
         self._mutation_started = False
 
     def replay(self, reason='replayed'):
-        events = self.press, self.move
+        passed = self.passed
+        events = None if passed else self.press, self.move
         self.clear()
         self.owner.sending = True
         # ShellShifter's segment picker already saw this gesture. A second press would stay open in it.
-        picker = getattr(sys.modules.get('uv_straight_pick'), '_session', None)
+        picker = None if passed else getattr(sys.modules.get('uv_straight_pick'), '_session', None)
         if picker is not None:
             picker.replaying_press = True
         try:
@@ -1604,6 +2158,7 @@ class ShellMarquee:
                 picker.replaying_press = False
         self.native += 1
         self._note_native(reason)
+        diagnose('marquee', path='Maya', reason=reason, press_sent_again=not passed)
 
     def handle(self, event):
         kind = event.type()
@@ -1618,8 +2173,9 @@ class ShellMarquee:
                 self._tso_at_press = bool(cmds.selectPref(
                     q=True, trackSelectionOrder=True))
                 self._ordered_at_press = self._ordered_enabled()
+                self.passed = not self.serves(event)  # First: if this fails, the press simply stays Maya's.
                 self.press = event.clone()
-                return True
+                return not self.passed
             return False
         if kind in (E.Hide, E.FocusOut, E.WindowDeactivate, E.UngrabMouse, E.Resize):
             self.clear()
@@ -1640,7 +2196,24 @@ class ShellMarquee:
             self.box.update()
             return True
         elif kind == E.MouseButtonRelease and event.button()==B.LeftButton:
-            if (self.move and self.press.modifiers() == event.modifiers() == K.NoModifier and
+            if (not self.passed and self.move is None and self.owner.multi
+                    and self.press.modifiers() == event.modifiers() == K.NoModifier
+                    and self.press.position() == event.position() and self.eligible()
+                    and not option('viewFlowDisableMultiClick')
+                    and self.native_context(om.MGlobal.getHiliteList().length(), True) is None
+                    and ShellLayer.visible(self.view) is None
+                    and not cmds.softSelect(q=True,softSelectEnabled=True)):
+                tso = bool(cmds.selectPref(q=True, trackSelectionOrder=True))
+                if tso == self._tso_at_press and (not tso or (
+                        self._ordered_at_press and self._ordered_enabled() and not self._ordered_failed)):
+                    hit = self.owner.multi.pick(event)
+                    if hit is not None:
+                        self.stats = {'plain_click': True}
+                        if self._apply_selection(hit,tso):
+                            self.owner.multi.clicks += 1
+                        return True
+            if (self.move and not self.passed and
+                    self.press.modifiers() == event.modifiers() == K.NoModifier and
                     (self.move.position()-self.press.position()).manhattanLength()>12):
                 tso = bool(cmds.selectPref(q=True, trackSelectionOrder=True))
                 reason = None
@@ -1666,7 +2239,7 @@ class ShellMarquee:
                     reason = self._refusal or 'enclosed_refused'
                 self.replay(reason or 'native_fallback')
                 return False
-            self.replay('not_plain_drag')
+            self.replay('passed_to_maya' if self.passed else 'not_plain_drag')
         elif kind in (E.MouseMove,E.MouseButtonPress,E.KeyPress,E.KeyRelease,E.Wheel,E.MouseButtonDblClick):
             if kind==E.KeyPress and event.key()==Qt.Key_Escape:
                 self.clear()
@@ -1675,9 +2248,1173 @@ class ShellMarquee:
         return False
 
 
+class MoveGroup:
+    """Whole UV shells of one or many meshes that one drag moves together.
+
+    batch holds the shown meshes joined into one mesh: MultiMeshUV.combine() or ShellMove.joined().
+    """
+    def __init__(self, batch, xy, lines, borders, meshes, chosen, version, index=None):
+        self.batch = batch
+        self.xy = xy
+        self.lines, self.borders = lines, borders  # UV edges with coordinates, sorted by shell.
+        self.meshes = meshes  # [(path, mesh, number of the mesh in batch)]
+        self.chosen = chosen  # Mask over the shells of batch; the last one stands for unused UVs.
+        self.version = version
+        self.index = index  # MultiMeshUV, or None for the index of one mesh.
+
+    def same(self, other):
+        import numpy as np
+        return (self.batch is other.batch and self.version == other.version
+                and [m[2] for m in self.meshes] == [m[2] for m in other.meshes]
+                and np.array_equal(self.chosen, other.chosen)
+                and (self.xy is other.xy or np.array_equal(self.xy, other.xy)))
+
+    def alive(self):
+        return self.index is None or (self.index.ready and self.index.version == self.version)
+
+    def uvs(self):
+        import numpy as np
+        return np.flatnonzero(self.chosen[self.batch['labels']])
+
+    def centre(self):
+        xy = self.xy[self.uvs()]
+        return tuple(((xy.min(0)+xy.max(0))*.5).tolist())
+
+    def components(self):
+        """Exact UV ranges for one command."""
+        import numpy as np
+        uvs, first = self.uvs(), self.batch['uv_start']
+        mesh = np.searchsorted(first, uvs, side='right')-1
+        cut = np.flatnonzero((np.diff(uvs) != 1) | (np.diff(mesh) != 0))
+        a, b = np.r_[0, cut+1], np.r_[cut, len(uvs)-1]
+        names = {number: path.fullPathName() for path, _, number in self.meshes}
+        return ['%s.map[%d:%d]' % (names[m], i, j) for m, i, j in
+                zip(mesh[a].tolist(), (uvs[a]-first[mesh[a]]).tolist(), (uvs[b]-first[mesh[a]]).tolist())]
+
+    def restore(self):
+        """Put back the coordinates of a command that failed halfway. It has left nothing to undo."""
+        import numpy as np
+        for _, mesh, number in self.meshes:
+            a, b = self.batch['uv_start'][number:number+2]
+            if not np.array_equal(self.xy[a:b], uv_points(mesh, np)):
+                mesh.setUVs(*(om.MFloatArray(axis) for axis in self.xy[a:b].T.tolist()))
+
+
+class ShellMove:
+    """Hand Maya's Move Tool one whole shell as its UV range, for the length of one drag.
+
+    With faces selected, the first movement looks every face up in a component made of
+    thousands of index ranges: 10 s for 160k faces. The same shell as map[a:b] takes 0.1 s.
+    Maya still owns the drag and its Undo. Anything unusual keeps the faces: see take().
+    """
+    OPTION = 'viewWNormalizeSelection'
+    MIN_FACES = 5000
+    SNAPS = 'grid', 'point', 'curve', 'viewPlane', 'meshCenter', 'pixelCenter'
+
+    def __init__(self, cache=None):
+        self.cache = cache
+        self.entry = None  # Index of the last mesh: a drag moves shells of one mesh.
+        self.saved = None  # (object handle, original selection, temporary component) of the drag.
+        self.counts = {}  # Drags per outcome, for diagnostics.
+        self.stats = {}
+        self.timer = QTimer()
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.prepare)
+        self.guard = QTimer()
+        self.guard.setInterval(250)
+        self.guard.timeout.connect(self.released)
+        self.selection = om.MEventMessage.addEventCallback('SelectionChanged', self.changed)
+
+    def changed(self, *_):
+        if self.saved is None and (self.entry is not None or option(self.OPTION, 1)):
+            self.timer.start(300)
+
+    @staticmethod
+    def target():
+        """[(path, mesh, faces)] when nothing but faces of plain meshes is selected, or the reason."""
+        selection = om.MGlobal.getActiveSelectionList()
+        found = []
+        for i in range(selection.length()):
+            try:
+                path, obj = selection.getComponent(i)
+            except (TypeError, RuntimeError):
+                return 'not only mesh faces are selected'
+            if obj.apiType() != om.MFn.kMeshPolygonComponent or not path.node().hasFn(om.MFn.kMesh):
+                return 'not only mesh faces are selected'
+            if path.isInstanced():
+                return 'mesh is instanced'
+            found.append((path, om.MFnMesh(path), om.MFnSingleIndexedComponent(obj)))
+        return found or 'nothing is selected'
+
+    @staticmethod
+    def alone():
+        """The GPU preview is on and one mesh fills the UV Editor: its own index serves the drag."""
+        return bool(option(GPUMove.OPTION)) and om.MGlobal.getHiliteList().length() == 1
+
+    @staticmethod
+    def sizes(mesh):
+        return mesh.currentUVSetName(), mesh.numUVs(), mesh.numPolygons, mesh.numFaceVertices
+
+    def current(self, path, mesh):
+        entry = self.entry
+        return (entry is not None and entry['handle'].isValid() and entry['handle'].object() == path.node()
+                and entry['sizes'] == self.sizes(mesh))
+
+    @staticmethod
+    def assignment(mesh):
+        counts, ids = mesh.getAssignedUVs()
+        return struct.pack('<%di' % len(counts), *counts), struct.pack('<%di' % len(ids), *ids)
+
+    def prepare(self):
+        """Index the selected mesh while Maya is idle. A drag never waits for it."""
+        try:
+            if not option(self.OPTION, 1):
+                self.entry = None
+                return
+            if self.saved is not None or QApplication.mouseButtons() != B.NoButton:
+                self.timer.start(300)
+                return
+            # Faces picked for modelling never need the index.
+            found = self.target() if cmds.selectType(q=True, meshUVShell=True) else ''
+            if (isinstance(found, str) or len(found) != 1 or not self.alone() and
+                    (found[0][2].isComplete or found[0][2].elementCount < self.MIN_FACES)):
+                if self.entry is not None and not self.entry['handle'].isValid():
+                    self.entry = None
+                return
+            path, mesh, _ = found[0]
+            if not self.current(path, mesh):
+                self.entry = None
+                self.entry = self.build(path, mesh)
+        except Exception as exc:
+            self.entry = None
+            om.MGlobal.displayWarning('UVSpeed move index: ' + str(exc))
+
+    def build(self, path, mesh, compact=False):
+        import numpy as np
+        clock = perf_counter()
+        layout = self.cache.read(path, mesh) if self.cache and not compact else None
+        raw = layout[:2] if layout is not None else self.assignment(mesh)
+        counts, ids = (np.frombuffer(a, np.int32) for a in raw)
+        entry = {'handle': om.MObjectHandle(path.node()), 'sizes': self.sizes(mesh), 'raw': raw,
+                 'layout': layout, 'faces': None}
+        size, labels = mesh.getUvShellsIds()
+        labels = int_array(labels)
+        # A face without UVs, or one that spans shells, leaves nothing to map: keep Maya's path.
+        if len(counts) == mesh.numPolygons and len(ids) == mesh.numFaceVertices and counts.min() > 0:
+            faces = labels[ids[counts.cumsum() - counts]]
+            if np.array_equal(labels[ids], np.repeat(faces, counts)):
+                used = np.unique(ids)
+                first, last = np.full(size, len(labels)), np.full(size, -1)
+                np.minimum.at(first, labels[used], used)
+                np.maximum.at(last, labels[used], used)
+                shell = np.full(len(labels), size, np.int32)  # Shell number `size` means unused.
+                shell[used] = labels[used]
+                entry.update(faces=faces, labels=shell, size=size,
+                             first=first, last=last, total=np.bincount(faces, minlength=size+1),
+                             whole=np.bincount(labels[used], minlength=size) == last - first + 1)
+        self.stats['build_ms'] = round((perf_counter() - clock) * 1000, 1)
+        return entry
+
+    def joined(self):
+        """The index of one mesh in the form of MultiMeshUV.combine()."""
+        import numpy as np
+        entry = self.entry
+        if 'batch' not in entry:
+            counts, ids = (np.frombuffer(a, np.int32) for a in entry['raw'])
+            starts = counts.cumsum() - counts
+            nxt = np.roll(ids, -1)
+            nxt[starts + counts - 1] = ids[starts]
+            labels, size = entry['labels'], entry['size']
+            pairs, rim = uv_edges(ids, nxt, labels, np)
+            entry['batch'] = dict(counts=counts, starts=starts, ids=ids, faces=entry['faces'],
+                                  labels=labels, total=entry['total'], pairs=pairs, border_pairs=pairs[rim],
+                                  line_shell=shell_starts(labels[pairs[:,0]], size, np),
+                                  border_shell=shell_starts(labels[pairs[rim,0]], size, np),
+                                  uv_start=np.array([0, len(entry['labels'])]), face_start=np.array([0, len(counts)]))
+        return entry['batch']
+
+    def unchanged(self, path, mesh):
+        """The UV layout behind the index of one mesh is still the same."""
+        layout = self.entry['layout']
+        same = (self.cache.read(path, mesh) is layout if layout is not None
+                else self.assignment(mesh) == self.entry['raw'])
+        if not same:
+            self.entry = None
+            self.timer.start(300)
+        return same
+
+    @staticmethod
+    def choose(batch, picked):
+        """Mask of the shells made of exactly these [(number of the mesh, faces)], or None."""
+        import numpy as np
+        first = batch['face_start']
+        ids = np.concatenate([np.arange(first[n], first[n+1]) if faces.isComplete
+                              else int_array(faces.getElements()) + first[n] for n, faces in picked])
+        count = np.bincount(batch['faces'][ids], minlength=len(batch['total']))
+        chosen = count > 0
+        return chosen if np.array_equal(count[chosen], batch['total'][chosen]) else None
+
+    def gather(self, found, multi):
+        """The MoveGroup of target() for the GPU preview, or the reason why Maya has to move it."""
+        import numpy as np
+        clock = perf_counter()
+        hilite = om.MGlobal.getHiliteList()
+        if hilite.length() == 1:
+            path, mesh, _ = found[0]
+            if any(f[0] != path for f in found):
+                return 'a selected mesh is not in the UV Editor'
+            if mesh.numFaceVertices > 4000000:
+                return 'mesh is too large'
+            if not self.current(path, mesh):
+                if mesh.numFaceVertices > 250000:
+                    self.timer.start(300)
+                    return 'index not ready'
+                self.entry = self.build(path, mesh, compact=True)
+            if not self.unchanged(path, mesh):
+                return 'UV layout changed'
+            if self.entry['faces'] is None:
+                return 'some faces have no UVs'
+            batch, xy, index, version = self.joined(), uv_points(mesh, np), None, 0
+            if not np.isfinite(xy).all():
+                return 'invalid UV coordinates'
+            lines, borders = (np.take(xy, batch[k], axis=0).reshape(-1, 4) for k in ('pairs', 'border_pairs'))
+            numbers = [0]*len(found)
+        else:
+            reason = multi.problem()
+            if reason:
+                return reason
+            numbers = []
+            for path, mesh, _ in found:
+                i = next((i for i in multi.numbers.get(om.MObjectHandle(path.node()).hashCode(), ())
+                          if multi.items[i].path == path), None)
+                if i is None:
+                    return 'a selected mesh is not in the UV Editor'
+                # The index follows dirty callbacks. What the drag writes to is compared exactly.
+                if multi.raw(mesh) != multi.items[i].raw:
+                    multi.dirty.add(i)
+                numbers.append(i)
+            if multi.dirty:
+                multi.step_now()
+                if not multi.ready:
+                    return 'index: ' + multi.last_error
+            batch, index, version = multi.batch, multi, multi.version
+            xy, lines, borders = batch['xy'], batch['lines'], batch['borders']
+        self.stats['verify_ms'] = round((perf_counter() - clock) * 1000, 2)
+        chosen = self.choose(batch, [(n, f[2]) for n, f in zip(numbers, found)])
+        if chosen is None:
+            return 'part of a UV shell is selected'
+        meshes = {n: (f[0], f[1], n) for n, f in zip(numbers, found)}
+        return MoveGroup(batch, xy, lines, borders, [meshes[n] for n in sorted(meshes)], chosen, version, index)
+
+    @staticmethod
+    def pivot():
+        """Pivot of Maya's UV Move Tool, or None while the tool has no coordinates."""
+        try:
+            value = cmds.texMoveContext('texMoveContext', q=True, position=True)
+        except RuntimeError:
+            return None
+        if value and len(value) == 2 and all(math.isfinite(x) for x in value):
+            return tuple(value)
+
+    @staticmethod
+    def handle_at(view, event, pivot):
+        """Part of the W manipulator under the pointer, in the pixels where Maya itself grabs it."""
+        bounds = UVPort.bounds(view)
+        if not bounds:
+            return None
+        l, b, r, t = bounds
+        u, v = pivot
+        x = event.position().x() - (u-l)/(r-l)*view.width()
+        # UV Editor Y increases downwards in Qt, and Maya flips it with height - 1 - y.
+        y = (t-v)/(t-b)*view.height() - event.position().y() - 1
+        # Measured in Maya 2027.3: only the global scale changes the manipulator, by the length of its
+        # shafts. A ring of 12 px and tips of 24 x 24 px stay, and everything is grabbed 8 px around.
+        shaft, near = 100.0 * cmds.manipOptions(q=True, scale=True)[0], 7.5
+        def arrow(along, across):
+            """Distance to the arrow, or infinity where it is not grabbed."""
+            across = abs(across)
+            tip = across - min(12, (shaft+24+near-along)*.5)
+            return min(across if 0 < along <= shaft and across <= near else math.inf,
+                       max(tip, shaft-along, 0) if shaft-near <= along <= shaft+24+near and tip <= near-1 else math.inf)
+        ring = math.hypot(x, y) - 12
+        if ring > 0 and math.hypot(max(abs(x)-near, 0), max(abs(y)-near, 0)) > 12:
+            ring = math.inf
+        # Maya grabs the nearest part. Where two are equally near, it knows better which one it takes.
+        (first, axis), (second, _) = sorted(((ring, 'UV'), (arrow(x, y), 'U'), (arrow(y, x), 'V')))[:2]
+        if first == math.inf or ring > 0 and second-first < 1:
+            return None
+        return axis, u, v, shaft
+
+    def context(self, view, panel):
+        """Why no drag in this UV Editor can be taken over now, or None."""
+        if view.devicePixelRatioF() != 1:
+            return 'display scale is not 100%'
+        if not cmds.selectMode(q=True, component=True) or not cmds.selectType(q=True, meshUVShell=True):
+            return 'not in UV Shell selection mode'
+        if not cmds.undoInfo(q=True, state=True):
+            return 'Undo is off'
+        if cmds.softSelect(q=True, softSelectEnabled=True) or cmds.symmetricModelling(q=True, symmetry=True):
+            return 'Soft Selection or symmetry is on'
+        if (any(cmds.snapMode(q=True, **{name: True}) for name in self.SNAPS)
+                or cmds.xformConstraint(q=True, type=True) != 'none'
+                or any(cmds.texMoveContext('texMoveContext', q=True, **{name: True})
+                       for name in ('snap', 'tweakMode', 'editPivotMode'))):
+            return 'snapping, constraint, tweak or pivot mode is on'
+        if isolated(panel, True) or option('textureWindowShaderFacesMode') != 0:
+            return 'some faces are hidden'
+        return None
+
+    def blocked(self, found):
+        """Why one of these meshes needs Maya's own move, or None. All meshes are asked at once."""
+        clock = perf_counter()
+        names = [path.fullPathName() for path, *_ in found]
+        def refuse(reason, i):
+            self.stats['mesh'] = names[i]
+            return reason
+        for i, (path, mesh, *_) in enumerate(found):
+            if (len(mesh.getUVSetNames()) != 1 or mesh.isIntermediateObject or mesh.isFromReferencedFile
+                    or mesh.isLocked):
+                return refuse('mesh has several UV sets, or is referenced or locked', i)
+            if mesh.hasAttribute('uvStraightConstraints'):
+                return refuse('mesh has ShellShifter guides', i)
+        def fed(names):
+            return cmds.listConnections([n + a for n in names for a in ('.inMesh', '.uvSet')], s=True, d=False)
+        if fed(names):
+            return refuse('mesh has construction history', next(i for i, n in enumerate(names) if fed([n])))
+        free = cmds.polyPinUV([n + '.map[*]' for n in names], q=True, unpinned=True) or []
+        want = ['.map[0:%d]' % (mesh.numUVs()-1) for _, mesh, *_ in found]
+        if sorted(want) != sorted(f[f.rfind('.map['):] for f in free):
+            self.stats['mesh'] = '%d meshes checked' % len(names)
+            return 'mesh has pinned UVs'
+        self.stats['meshes_ms'] = round((perf_counter() - clock) * 1000, 2)
+        return None
+
+    def swappable(self, found):
+        """(path, first, last, faces) of one large shell with consecutive UV ids, or the reason."""
+        if len(found) != 1 or found[0][2].isComplete or found[0][2].elementCount < self.MIN_FACES:
+            return 'not a large face selection of one mesh'  # Maya looks a complete component up directly.
+        path, mesh, faces = found[0]
+        if not self.current(path, mesh):
+            self.timer.start(300)
+            return 'index not ready'
+        # ShellShifter tracks the order. Maya joins faces that come back, so only a single pick keeps its order.
+        if (cmds.selectPref(q=True, trackSelectionOrder=True)
+                and om.MGlobal.getActiveSelectionList(orderedSelectionIfAvailable=True).length() != 1):
+            return 'shell was picked in parts and the order is tracked'
+        reason = self.blocked(found)
+        if reason:
+            return reason
+        if not self.unchanged(path, mesh):
+            return 'UV layout changed'
+        entry = self.entry
+        chosen = (self.choose(dict(face_start=(0, mesh.numPolygons), faces=entry['faces'], total=entry['total']),
+                              [(0, faces)]) if entry['faces'] is not None else None)
+        shells = [] if chosen is None else chosen.nonzero()[0]
+        if len(shells) != 1 or not entry['whole'][shells[0]]:
+            return 'not one whole shell with consecutive UV ids'
+        return path, int(entry['first'][shells[0]]), int(entry['last'][shells[0]]), faces.getElements()
+
+    def begin(self, view, panel, event, preview=None):
+        """Called for a press that Maya has not seen yet."""
+        self.restore()
+        if (event.button() not in (B.LeftButton, B.MiddleButton) or event.buttons() != event.button()
+                or event.modifiers() != K.NoModifier or not option(self.OPTION, 1)
+                or cmds.currentCtx() != 'moveSuperContext'):
+            return
+        clock = perf_counter()
+        self.stats = {}
+        try:
+            found = self.take(view, panel, event, preview)
+        except Exception as exc:
+            self.restore()
+            found = 'check failed: ' + str(exc)
+        self.stats['outcome'] = found
+        self.stats['press_ms'] = round((perf_counter() - clock) * 1000, 2)
+        self.counts[found] = self.counts.get(found, 0) + 1
+        if found == 'gpu':
+            return True
+        if self.saved is None:
+            diagnose('move', **self.stats)
+
+    def take(self, view, panel, event, preview):
+        """Start the GPU preview ('gpu') or swap the selection ('used'), or say why Maya moves it alone."""
+        # A press beside the manipulator is a selection click: find that out before anything expensive.
+        left, pivot, handle = event.button() == B.LeftButton, None, None
+        if left:
+            if not UVPort.bounds(view):
+                return 'UV Editor camera is not readable in this Maya build'
+            pivot = self.pivot()
+            if pivot is not None:
+                handle = self.handle_at(view, event, pivot)
+                if handle is None:
+                    return 'not on the manipulator'
+        reason = self.context(view, panel)
+        if reason:
+            return reason
+        found = self.target()
+        if isinstance(found, str):
+            return found
+        reason = None
+        if preview and option(preview.OPTION):
+            reason = self.blocked(found)
+            if reason:
+                return reason
+            group = self.gather(found, preview.owner.multi)
+            if isinstance(group, str):
+                reason = group
+            else:
+                if left and handle is None:
+                    handle = self.handle_at(view, event, group.centre())
+                    if handle is None:
+                        return 'not on the manipulator'
+                reason = preview.begin(event, group, handle)
+                if reason is None:
+                    self.stats['axis'] = preview.axis
+                    return 'gpu'
+        if left and handle is None:
+            return reason or 'not on the manipulator'
+        swap = self.swappable(found)
+        if isinstance(swap, str):
+            return reason or swap
+        self.swap(*swap)
+        if reason:
+            self.stats['gpu_refusal'] = reason
+        return 'used'
+
+    def report(self):
+        """What happened to the drags of this session, for the UVSpeed menu."""
+        counts = {k: n for k, n in self.counts.items() if k != 'not on the manipulator'}
+        total = sum(counts.values())
+        lines = ['UVSpeed W: %d of %d drags used the GPU preview' % (counts.pop('gpu', 0), total)]
+        lines += ['  %d x %s' % (n, k) for k, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+        lines.append('  last: ' + ', '.join('%s=%s' % kv for kv in self.stats.items()))
+        return '\n'.join(lines)
+
+    def swap(self, path, first, last, picked):
+        # Maya may reuse the live component, so keep a private copy of the faces.
+        copy = om.MFnSingleIndexedComponent()
+        obj = copy.create(om.MFn.kMeshPolygonComponent)
+        copy.addElements(picked)
+        original = om.MSelectionList()
+        original.add((path, obj))
+        moved = om.MSelectionList()
+        moved.add('%s.map[%d:%d]' % (path.fullPathName(), first, last))
+        part = om.MFnSingleIndexedComponent(moved.getComponent(0)[1])
+        if part.componentType != om.MFn.kMeshMapComponent or part.elementCount != last - first + 1:
+            raise RuntimeError('unexpected UV component')
+        self.saved = om.MObjectHandle(path.node()), original, moved
+        om.MGlobal.setActiveSelectionList(moved)  # Not a command: Undo keeps only the move.
+        self.guard.start()
+
+    def released(self):
+        if QApplication.mouseButtons() == B.NoButton:
+            self.restore()
+
+    def restore(self):
+        """Bring the faces back unless something else has been selected meanwhile."""
+        self.guard.stop()
+        if self.saved is None:
+            return
+        node, original, moved = self.saved
+        clock = perf_counter()
+        try:
+            active = om.MGlobal.getActiveSelectionList()
+            if node.isValid() and active.length() == 1:
+                path, obj = active.getComponent(0)
+                if (path == moved.getDagPath(0) and obj.apiType() == om.MFn.kMeshMapComponent
+                        and om.MFnSingleIndexedComponent(obj).isEqual(moved.getComponent(0)[1])):
+                    om.MGlobal.setActiveSelectionList(original)
+        except RuntimeError as exc:
+            om.MGlobal.displayWarning('UVSpeed move selection: ' + str(exc))
+        finally:
+            self.saved = None
+        self.stats['restore_ms'] = round((perf_counter() - clock) * 1000, 1)
+        diagnose('move', **self.stats)
+
+    def close(self):
+        self.restore()
+        if self.selection is not None:  # Maya's exit releases the views, an unload after it does so again.
+            om.MMessage.removeCallback(self.selection)
+            self.selection = None
+        self.timer.stop()
+        self.guard.stop()
+        self.entry = None
+
+
+BLIT_VS = """#version 120
+attribute vec2 pos;
+varying vec2 t;
+void main() { t = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }
+"""
+BLIT_FS = """#version 120
+uniform sampler2D tex;
+varying vec2 t;
+void main() { gl_FragColor = vec4(texture2D(tex, t).rgb, 1.0); }
+"""
+
+
+from PySide6.QtOpenGL import QOpenGLFramebufferObject
+from PySide6.QtWidgets import QMenuBar
+
+
+class MoveAppearance:
+    """Cache a color-managed 0-1 image without reading the desktop or touching Maya selection."""
+    def __init__(self, owner):
+        self.owner = owner
+        self.image = None
+        self.key = None
+        self.job = None
+        self.error = ''
+        self.stamp = None
+        self.palette = None
+        self.version = 0
+        self.sheet = self.sheet_key = None
+
+    @staticmethod
+    def decode(job, path, processor, limit):
+        # No Maya, QWidget, or GL calls on this worker. It owns the result until publication.
+        try:
+            import numpy as np
+            from PySide6.QtGui import QImageReader
+            reader = QImageReader(path)
+            size = reader.size()
+            if not size.isValid() or size.width()*size.height()>67108864:
+                raise ValueError('image dimensions')
+            im = reader.read()
+            if im.isNull():
+                raise ValueError(reader.errorString())
+            if max(im.width(), im.height()) > limit:
+                im = im.scaled(limit,limit,Qt.KeepAspectRatio,Qt.SmoothTransformation)
+            im = im.convertToFormat(QImage.Format_RGBA8888)
+            pixels = np.frombuffer(im.bits(),np.uint8).reshape(im.height(),im.width(),4)
+            if processor is not None:
+                for row in range(0,im.height(),128):
+                    chunk = pixels[row:row+128,:,:3]
+                    rgb = np.ascontiguousarray(chunk,np.float32)/255.
+                    processor.applyRGB(rgb)
+                    chunk[:] = np.clip(rgb*255.+.5,0,255)
+            job.append((im,''))
+        except Exception as exc:
+            job.append((None,str(exc)))
+
+    def query(self, flag):
+        return cmds.textureWindow(self.owner.owner.panel,q=True,**{flag:True})
+
+    def source_key(self):
+        q = self.query
+        if q('displayDistortion') or q('displaySolidMap') or q('displayCheckered'):
+            raise ValueError('native shading mode')
+        if not q('imageDisplay'):
+            return ()
+        # ImageUI can still hold image indices from the previous scene during
+        # File New/Open. Never ask it to dereference an absent texture.
+        files = cmds.ls(type='file')
+        if not files:
+            # The default material can report a phantom texture with no file node.
+            return ()
+        count = q('numberOfTextures')
+        if count > len(files):
+            raise ValueError('unsupported texture source')
+        if not count:
+            return ()
+        n = q('textureNumber')
+        if (not 0 <= n < count or not q('numberOfImages')
+                or not om.MGlobal.getHiliteList().length()):
+            raise ValueError('texture list not ready')
+        names = q('textureNames') or []
+        if (not 0<=n<len(names) or q('displayStyle') not in ('color','colorWithMask')
+                or q('exposure')!=0 or q('gamma')!=1 or q('imageTileRange')!=[0.,0.,1.,1.]
+                or q('imageRatio') or any(q('scale'+c)!=1 for c in ('Red','Green','Blue'))):
+            raise ValueError('native image mode')
+        return (names[n],n,bool(q('cmEnabled')),q('viewTransformName'),bool(q('imageUnfiltered')))
+
+    def update(self):
+        try:
+            self.warm()
+        except Exception as exc:
+            self.error = str(exc)
+
+    def warm(self):
+        o = self.owner
+        if (o.active or not option(o.OPTION) or not o.owner.view.isVisible()
+                or not cmds.selectMode(q=True,component=True)
+                or not cmds.selectType(q=True,meshUVShell=True)
+                or not om.MGlobal.getHiliteList().length()):
+            return
+        self.refresh_source()
+        if (not o.active and option(o.OPTION) and o.owner.view.isVisible()
+                and self.key is not None and not self.job and self.sheet is None):
+            bounds = UVPort.bounds(o.owner.view)
+            if bounds:
+                o.bounds,o.size = bounds,o.owner.view.size()
+                self.prepare()
+
+    def refresh_source(self):
+        o = self.owner
+        if o.active or not option(o.OPTION) or not o.owner.view.isVisible():
+            return
+        try:
+            key = self.source_key()
+            if self.job:
+                stamp, result = self.job
+                if not result:
+                    return
+                self.job = None
+                self.image,self.error = result[0]
+                self.stamp = stamp
+                self.version += 1
+                self.sheet = self.sheet_key = None
+            if not key:
+                self.image = self.stamp = None
+                self.key = key
+                return
+            matches = []
+            for node in cmds.ls(type='file') or ():
+                path = cmds.getAttr(node+'.fileTextureName')
+                if path and os.path.basename(path).casefold()==os.path.basename(key[0]).casefold():
+                    matches.append((node,path))
+            if len(matches)!=1:
+                raise ValueError('unresolved texture')
+            node,path = matches[0]
+            if not os.path.isabs(path):
+                path = cmds.workspace(expandName=path)
+            if not os.path.isfile(path) or cmds.getAttr(node+'.useFrameExtension') or cmds.getAttr(node+'.uvTilingMode'):
+                raise ValueError('native texture source')
+            space = cmds.getAttr(node+'.colorSpace')
+            stamp = (key,path,os.stat(path).st_mtime_ns,space,cmds.colorManagementPrefs(q=True,cmEnabled=True))
+            self.key = key
+            if stamp == self.stamp:
+                return
+            processor = None
+            if key[2] and stamp[-1]:
+                import PyOpenColorIO as ocio
+                display = cmds.colorManagementPrefs(q=True,displayName=True)
+                cfg = ocio.GetCurrentConfig()
+                view = next(v for v in cfg.getViews(display) if key[3] in (v,v+' ('+display+')'))
+                processor = cfg.getProcessor(space,display,view,ocio.TRANSFORM_DIR_FORWARD).getDefaultCPUProcessor()
+            result = []
+            self.error = ''
+            threading.Thread(target=MoveAppearance.decode,args=(result,path,processor,4096),
+                             name='UVSpeed texture',daemon=True).start()
+            self.job = stamp,result
+        except Exception as exc:
+            self.key = None
+            self.error = str(exc)
+
+    def prepare(self):
+        from PySide6.QtGui import QColor,QFont
+        o = self.owner
+        q = self.query
+        try:
+            if self.job and self.job[1]:
+                self.refresh_source()  # Decoded since the last scan.
+            key = self.source_key()
+            if key and (key!=self.key or self.job or self.image is None or not self.stamp
+                        or self.stamp[0]!=key or self.stamp[-1]!=cmds.colorManagementPrefs(q=True,cmEnabled=True)):
+                return False
+            wire = tuple(q('wireframeComponentColor')[:3])
+            border = tuple(q('textureBorderColor')[:3])
+            palette = (wire,border,q('cmEnabled'),q('viewTransformName'),cmds.colorManagementPrefs(q=True,cmEnabled=True))
+            if self.palette != palette:
+                self.wire,self.border = wire,border
+                if palette[2] and palette[4]:
+                    import PyOpenColorIO as ocio
+                    cfg = ocio.GetCurrentConfig()
+                    display = cmds.colorManagementPrefs(q=True,displayName=True)
+                    view = next(v for v in cfg.getViews(display) if palette[3] in (v,v+' ('+display+')'))
+                    src = cmds.colorManagementPrefs(q=True,renderingSpaceName=True)
+                    cpu = cfg.getProcessor(src,display,view,ocio.TRANSFORM_DIR_FORWARD).getDefaultCPUProcessor()
+                    self.wire,self.border = [tuple(cpu.applyRGB(list(c))) for c in (wire,border)]
+                self.palette = palette
+            self.width = max(1,min(8,q('textureBorderWidth'))) if q('displayTextureBorder') else 0
+            flags = {k:q(k) for k in ('toggle','spacing','divisions','displayAxes','displayGridLines',
+                      'displayDivisionLines','displayLabels','gridLinesColor','tileLinesColor','gridNumbersColor',
+                      'subdivisionLinesColor','imageDim','displayUVStatisticsHUD','displayUVPositionHUD')}
+            bg = cmds.displayRGBColor('background',q=True)[:3]
+            w,h = o.size.width(),o.size.height()
+            l,b,r,t = o.bounds
+            self.hud = flags['displayUVStatisticsHUD'] or flags['displayUVPositionHUD']
+            cache = (key,self.version,w,h,o.bounds,flags,bg)
+            if self.sheet_key == cache:
+                return True
+            if w*h>16000000:
+                return False
+            image = QImage(w,h,QImage.Format_RGBA8888)
+            color = lambda rgb: QColor.fromRgbF(*rgb[:3])
+            image.fill(color(bg))
+            p = QPainter(image)
+            try:
+                sx,sy = w/(r-l),h/(t-b)
+                x0,y0 = -l*sx,t*sy
+                if flags['toggle']:
+                    p.setFont(QFont('Arial',7))
+                    div = max(1,flags['divisions']) if flags['displayDivisionLines'] else 1
+                    step = flags['spacing']/div
+                    if step>0 and max(r-l,t-b)/step<1200:
+                        for horiz,lo,hi in ((False,l,r),(True,b,t)):
+                            for i in range(math.ceil(lo/step),math.floor(hi/step)+1):
+                                if (i==0 and not flags['displayAxes']) or (i and not flags['displayGridLines']):
+                                    continue
+                                n = i*step
+                                coord = math.floor(y0-n*sy if horiz else x0+n*sx)
+                                rgb = 'tileLinesColor' if abs(n-round(n))<1e-6 else 'subdivisionLinesColor' if i%div else 'gridLinesColor'
+                                p.setPen(color(flags[rgb]))
+                                if horiz:
+                                    p.drawLine(0,coord,w,coord)
+                                else:
+                                    p.drawLine(coord,0,coord,h)
+                                if i and not i%div and flags['displayLabels'] and step*div*sx>26:
+                                    p.setPen(color(flags['gridNumbersColor']))
+                                    p.drawText(round(x0)+2 if horiz else coord+1,coord-1 if horiz else round(y0)-2,'%g'%n)
+                if key:
+                    p.setRenderHint(QPainter.SmoothPixmapTransform,not key[4])
+                    if flags['imageDim']:
+                        p.setOpacity(.5)
+                    p.drawImage(QRectF(x0,y0-sy,sx,sy),self.image)
+                    p.setOpacity(1.)
+                    if flags['toggle'] and flags['displayGridLines']:
+                        p.setPen(color(flags['tileLinesColor']))
+                        p.drawRect(QRectF(x0,y0-sy,sx,sy))
+            finally:
+                p.end()
+            self.sheet = image.mirrored(False,True)
+            self.sheet_key = cache
+            self.error = ''
+            return True
+        except Exception as exc:
+            self.error = str(exc)
+            return False
+
+
+class MoveBuffer(QOpenGLWindow):
+    """One static background per gesture. Redraw only the translated UV shells."""
+    def __init__(self, owner):
+        super().__init__()
+        fmt = QSurfaceFormat()
+        fmt.setVersion(2, 1)
+        fmt.setSwapInterval(0)
+        self.setFormat(fmt)
+        self.setFlag(Qt.WindowTransparentForInput)
+        self.owner = owner
+        self.failed = False
+        self.fbo = self.program = self.blit = self.vbo = None
+        self.sheet = self.texture = None
+        self.generation = -1
+
+    def fail(self, error):
+        self.failed = True
+        om.MGlobal.displayWarning('UVSpeed GPU Move: ' + str(error))
+        QTimer.singleShot(0, self.owner.cancel)
+
+    def initializeGL(self):
+        def shader(vs, fs):
+            p = QOpenGLShaderProgram(self)
+            if (not p.addShaderFromSourceCode(QOpenGLShader.Vertex, vs)
+                    or not p.addShaderFromSourceCode(QOpenGLShader.Fragment, fs)
+                    or not p.link()):
+                raise RuntimeError(p.log())
+            return p
+        try:
+            self.program = shader("""#version 120
+                attribute vec2 pos;
+                uniform vec4 camera;
+                uniform vec4 shift;
+                void main(){gl_Position=vec4((pos+shift.xy-camera.xy)*camera.zw-1.,0.,1.);}
+                """, """#version 120
+                uniform vec4 tint;
+                void main(){
+                    if(tint.a<0.99 && (mod(floor(gl_FragCoord.x),2.)+mod(floor(gl_FragCoord.y),2.))>0.) discard;
+                    gl_FragColor=tint;
+                }
+                """)
+            self.blit = shader(BLIT_VS, BLIT_FS)
+            self.sheet = self.texture = None
+            self.vbo = QOpenGLBuffer()
+            if not self.vbo.create():
+                raise RuntimeError('Move VBO')
+            self.generation = -1
+            self.fbo = None
+        except Exception as exc:
+            self.fail(exc)
+
+    def paintGL(self):
+        o = self.owner
+        if self.failed or not o.active:
+            return
+        try:
+            gl = self.context().functions()
+            w, h = o.size.width(), o.size.height()
+            gl.glViewport(0, 0, w, h)
+            gl.glDisable(0x0B71)  # depth
+            gl.glDisable(0x0BE2)  # blending
+            if not self.vbo.bind():
+                raise RuntimeError('Move VBO bind')
+            p = self.program
+
+            def bind(program):
+                if not program.bind():
+                    raise RuntimeError(program.log())
+                program.enableAttributeArray('pos')
+                program.setAttributeBuffer('pos', 0x1406, 0, 2, 8)
+
+            def draw(name, mode, tint, alpha=1.):
+                start, n = o.ranges[name]
+                if n:
+                    p.setUniformValue('tint', QVector4D(*tint, alpha))
+                    gl.glDrawArrays(mode, start, n)
+
+            if self.generation != o.generation:
+                clock = perf_counter()
+                self.vbo.allocate(o.data, len(o.data))
+                if self.vbo.size() != len(o.data):
+                    raise RuntimeError('Move GPU upload')
+                if not self.fbo or self.fbo.width() != w or self.fbo.height() != h:
+                    self.fbo = QOpenGLFramebufferObject(w, h)
+                if not self.fbo.isValid() or not self.fbo.bind():
+                    raise RuntimeError('Move background framebuffer')
+                try:
+                    from PySide6.QtOpenGL import QOpenGLTexture
+                    look = o.look
+                    if self.sheet is not look.sheet:
+                        if self.texture:
+                            self.texture.destroy()
+                        self.texture = QOpenGLTexture(look.sheet,QOpenGLTexture.DontGenerateMipMaps)
+                        if not self.texture.isCreated():
+                            raise RuntimeError('UV texture upload')
+                        self.texture.setMinMagFilters(QOpenGLTexture.Nearest,QOpenGLTexture.Nearest)
+                        self.sheet = look.sheet
+                    bind(self.blit)
+                    self.blit.setUniformValue(self.blit.uniformLocation('tex'),0)
+                    self.texture.bind(0)
+                    gl.glDrawArrays(4,0,6)
+                    self.texture.release()
+                    self.blit.disableAttributeArray('pos')
+                    self.blit.release()
+                    bind(p)
+                    p.setUniformValue('camera', o.camera)
+                    p.setUniformValue('shift', QVector4D(0,0,0,0))
+                    draw('background',1,look.wire)
+                    if look.width:
+                        gl.glLineWidth(float(look.width))
+                        draw('borders',1,look.border)
+                        gl.glLineWidth(1.)
+                    p.disableAttributeArray('pos')
+                    p.release()
+                finally:
+                    self.fbo.release()
+                self.generation = o.generation
+                o.upload = round((perf_counter()-clock)*1000, 2)
+            gl.glViewport(0,self.height()-h,w,h)
+            bind(self.blit)
+            self.blit.setUniformValue(self.blit.uniformLocation('tex'), 0)
+            gl.glActiveTexture(0x84C0)
+            gl.glBindTexture(0x0DE1, self.fbo.texture())
+            gl.glDrawArrays(4, 0, 6)
+            gl.glBindTexture(0x0DE1, 0)
+            self.blit.disableAttributeArray('pos')
+            self.blit.release()
+            bind(p)
+            p.setUniformValue('shift', QVector4D(*o.delta, 0, 0))
+            gl.glEnable(0x0BE2)
+            gl.glBlendFunc(0x0302,0x0303)
+            draw('fill',4,(1.,.62,.28),.75)
+            gl.glDisable(0x0BE2)
+            draw('lines',1,(1.,.62,.22))
+            if o.look.width:
+                gl.glLineWidth(float(o.look.width))
+                draw('outline',1,(.90,.68,.47))
+                gl.glLineWidth(1.)
+            if o.grip:
+                yellow = (1.,.9,.08)
+                for axis, color in (('U',(1.,.12,.08)), ('V',(.2,1.,.05))):
+                    draw(axis, 4, yellow if o.axis == axis else color)
+                draw('ring', 2, yellow if o.axis == 'UV' else (1.,1.,1.))
+            p.disableAttributeArray('pos')
+            p.release()
+            self.vbo.release()
+            o.frames.append(perf_counter())
+        except Exception as exc:
+            self.fail(exc)
+
+
+class GPUMove(QObject):
+    """Free W translation via MMB or the centre, constrained via LMB on U/V."""
+    OPTION = 'viewWGPUDrag'
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.window = self.menu = None
+        self.look = MoveAppearance(self)
+        self.active = False
+        self.generation = 0
+        self.watch = None
+        self.frames = []
+        self.group = self.data = None
+        self.upload = self.moved = None
+        self.last = {}
+
+    def attach_menu(self):
+        if self.menu and shiboken6.isValid(self.menu):
+            return
+        view = self.owner.view
+        bar = view.window().findChild(QMenuBar, self.owner.panel)
+        if not bar or not bar.isVisible():
+            return
+        self.menu = bar.addMenu('UVSpeed')
+        action = self.menu.addAction('GPU Move Preview (W)')
+        action.setCheckable(True)
+        action.setToolTip('Drag the centre or U/V arrows with LMB. MMB moves freely. Esc cancels.')
+        action.setChecked(bool(option(self.OPTION)))
+        self.menu.aboutToShow.connect(self.sync_menu)
+        action.triggered.connect(self.toggle)
+        status = self.menu.addAction('Print W Move Status')
+        status.setToolTip('How many drags used the GPU preview, why others did not, and the timings of the last one.')
+        status.triggered.connect(lambda *_: om.MGlobal.displayInfo(self.owner.mover.report()))
+
+    def sync_menu(self):
+        self.menu.actions()[0].setChecked(bool(option(self.OPTION)))
+
+    def toggle(self, enabled):
+        cmds.optionVar(iv=(self.OPTION, int(enabled)))
+        self.owner.mover.changed()
+        self.look.update()
+        if not enabled:
+            self.look = MoveAppearance(self)
+            if self.window and shiboken6.isValid(self.window):
+                self.window.deleteLater()
+                self.window = None
+
+    def geometry(self, group):
+        """Split the joined mesh into a static background and the moving shells. Once per drag."""
+        import numpy as np
+        batch, xy, chosen = group.batch, group.xy, group.chosen
+        l,b,r,t = self.bounds
+        lines, still = split_shells(group.lines, batch['line_shell'], chosen, np)
+        outline, borders = split_shells(group.borders, batch['border_shell'], chosen, np)
+        parts = [('quad', [np.array([[-1,-1],[1,-1],[-1,1],[1,-1],[1,1],[-1,1]],np.float32)]),
+                 ('background', still), ('borders', borders), ('outline', outline), ('lines', lines)]
+        # Only fill simple triangles and convex quads; show other polygons as outlines.
+        faces, counts, starts, ids = chosen[batch['faces']], batch['counts'], batch['starts'], batch['ids']
+        tri = starts[faces & (counts==3)]
+        fill = xy[ids[(tri[:,None]+np.arange(3)).ravel()]]
+        quad = starts[faces & (counts==4)]
+        if len(quad):
+            q = xy[ids[quad[:,None]+np.arange(4)]]
+            v = np.roll(q,-1,axis=1)-q
+            v2 = np.roll(v,-1,axis=1)
+            z = v[:,:,0]*v2[:,:,1]-v[:,:,1]*v2[:,:,0]
+            q = q[(z.min(1)>0)|(z.max(1)<0)]
+            fill = np.concatenate((fill,q[:,[0,1,2,0,2,3]].reshape(-1,2)))
+        parts.append(('fill',[fill]))
+        if self.grip:
+            # Attach the glyph to the same UV transform as the shell. No per-frame upload.
+            _, pu, pv, length = self.grip
+            unit = np.array([(r-l)/self.size.width(), (t-b)/self.size.height()])
+            def glyph(name, pixels):
+                parts.append((name, [(pixels*unit+(pu,pv)).astype(np.float32)]))
+            arrow = np.array([(12,-1),(length,-1),(12,1),(12,1),(length,-1),(length,1),
+                              (length,-12),(length+24,0),(length,12)])
+            glyph('U', arrow)
+            glyph('V', arrow[:,::-1])
+            angles = np.arange(48)*math.tau/48
+            glyph('ring', 12*np.column_stack((np.cos(angles),np.sin(angles))))
+        self.ranges = {}
+        start = 0
+        for name, pieces in parts:
+            count = sum(p.size for p in pieces)//2
+            self.ranges[name] = start, count
+            start += count
+        self.data = b''.join(memoryview(np.ascontiguousarray(p)).cast('B') for _, pieces in parts for p in pieces if p.size)
+
+    def begin(self, event, group, handle=None):
+        """Start the preview of a MoveGroup. None on success, or the reason."""
+        if self.active:
+            return 'another drag is active'
+        view = self.owner.view
+        try:
+            if ShellLayer.visible(view) is not None:
+                return 'ShellShifter layers are visible'
+            if self.window and shiboken6.isValid(self.window) and self.window.failed:
+                return 'OpenGL preview failed earlier'
+            self.bounds = UVPort.bounds(view)
+            if not self.bounds:
+                return 'UV Editor camera is not readable in this Maya build'
+            self.size = view.size()
+            self.button = event.button()
+            self.grip = handle
+            self.axis = handle[0] if handle else 'UV'
+            l,b,r,t = self.bounds
+            self.camera = QVector4D(l,b,2/(r-l),2/(t-b))
+            stats, clock = self.owner.mover.stats, perf_counter()
+            if not self.look.prepare():
+                return 'UV Editor picture: ' + (self.look.error or 'the texture is still loading')
+            stats['look_ms'], clock = round((perf_counter()-clock)*1000,2), perf_counter()
+            self.geometry(group)
+            stats['geometry_ms'] = round((perf_counter()-clock)*1000,2)
+            if self.window is None or not shiboken6.isValid(self.window):
+                view.winId()
+                if not view.windowHandle():
+                    raise RuntimeError('Missing viewport handle')
+                self.window = MoveBuffer(self)
+                self.window.setParent(view.windowHandle())
+            # Leave the native statistics strip uncovered when below the UV content.
+            rect = view.rect()
+            if (self.look.hud and b < -20*(t-b)/rect.height()
+                    and group.xy[:,1].min()>=0 and (not self.grip or self.grip[2]>=0)):
+                rect.adjust(0,0,0,-18)
+            self.window.setGeometry(rect)
+            self.group = group
+            self.origin = QPointF(event.position())
+            self.delta = (0.,0.)
+            self.generation += 1
+            self.frames = []
+            self.upload = self.moved = None
+            self.started = perf_counter()
+            self.watch = om.MEventMessage.addEventCallback('SelectionChanged',self.cancel)
+            self.active = True
+            QApplication.instance().installEventFilter(self)
+            stats.update(shells=int(group.chosen.sum()), meshes=len(group.meshes))
+            return None
+        except Exception as exc:
+            self.cancel()
+            om.MGlobal.displayWarning('UVSpeed GPU Move unavailable: '+str(exc))
+            return 'preview failed: ' + str(exc)
+
+    def offset(self, event):
+        pos = event.position() - self.origin
+        l,b,r,t = self.bounds
+        du = 0. if self.axis == 'V' else pos.x() * (r-l)/self.size.width()
+        dv = 0. if self.axis == 'U' else -pos.y() * (t-b)/self.size.height()
+        return du, dv
+
+    def valid(self):
+        view = self.owner.view
+        return (self.active and self.window and shiboken6.isValid(self.window)
+                and not self.window.failed and view.isVisible() and view.size() == self.size
+                and UVPort.bounds(view) == self.bounds and self.group.alive())
+
+    def finish(self, event):
+        clock = perf_counter()
+        du, dv = self.offset(event)
+        if not (du or dv):
+            return self.cancel('no movement')
+        if not self.valid():
+            return self.cancel('the view changed')
+        # Check the original meshes again before the only write. A callback, script,
+        # Undo or panel change during preview must never redirect the operation.
+        mover, group = self.owner.mover, self.group
+        press = dict(mover.stats)
+        reason = mover.context(self.owner.view, self.owner.panel)
+        if not reason and cmds.currentCtx() != 'moveSuperContext':
+            reason = 'the tool changed'
+        if not reason and ShellLayer.visible(self.owner.view) is not None:
+            reason = 'ShellShifter layers are visible'
+        if not reason:
+            found = mover.target()
+            reason = found if isinstance(found, str) else mover.blocked(found)
+        if not reason:
+            again = mover.gather(found, self.owner.multi)
+            reason = again if isinstance(again, str) else None if again.same(group) else 'the shells changed'
+        mover.stats = press  # The checks above have timed themselves again.
+        if reason or not self.valid():
+            return self.cancel(reason or 'the view changed')
+        comp = group.components()
+        checked = perf_counter()
+        self.stop()
+        try:
+            cmds.polyEditUV(comp, relative=True, u=du, v=dv)  # One command, one Undo for all meshes.
+        except Exception:
+            group.restore()
+            raise
+        done = perf_counter()
+        self.last.update(committed=True, delta=(du,dv), ranges=len(comp),
+                         recheck_ms=round((checked-clock)*1000,2), commit_ms=round((done-checked)*1000,2))
+        mover.stats.update(self.last)
+        diagnose('gpu_move', **mover.stats)
+        self.owner.multi.schedule()  # Read the moved meshes again now, not at the next press.
+
+    def eventFilter(self, target, event):
+        # Maya routes shortcuts to the editor window before the GL widget.
+        if self.active:
+            kind = event.type()
+            if kind in (E.ShortcutOverride, E.KeyPress) and event.key() == Qt.Key_Escape:
+                event.accept()
+                if kind == E.KeyPress:
+                    self.cancel('Esc')
+                return True
+            if kind in (E.KeyPress, E.ApplicationDeactivate):
+                self.cancel()
+        return False
+
+    def handle(self, event):
+        kind = event.type()
+        try:
+            if kind == E.MouseMove:
+                if event.buttons() != self.button or event.modifiers() or not self.valid():
+                    self.cancel()
+                else:
+                    self.delta = self.offset(event)
+                    if self.moved is None and any(self.delta):
+                        self.moved = perf_counter()
+                    if not self.window.isVisible() and any(self.delta):
+                        self.window.show()
+                    self.window.update()
+                return True
+            if kind == E.MouseButtonRelease:
+                if event.button() == self.button and not event.modifiers():
+                    self.finish(event)
+                else:
+                    self.cancel()
+                return True
+            if kind in (E.MouseButtonPress, E.MouseButtonDblClick, E.Wheel, E.KeyPress,
+                        E.Hide, E.FocusOut, E.Resize, E.WindowDeactivate, E.UngrabMouse, E.ContextMenu):
+                self.cancel()
+                return kind == E.MouseButtonPress or (kind == E.KeyPress and event.key() == Qt.Key_Escape)
+        except Exception as exc:
+            self.cancel()
+            om.MGlobal.displayWarning('UVSpeed GPU Move: '+str(exc))
+            return True
+        return False
+
+    def stop(self):
+        """Take the preview down. Nothing has been written to Maya yet."""
+        if self.active:
+            QApplication.instance().removeEventFilter(self)
+            self.last = dict(committed=False, frames=len(self.frames),
+                             elapsed_ms=round((perf_counter()-self.started)*1000,2))
+            if self.frames and self.moved is not None:
+                gaps = sorted(b-a for a,b in zip(self.frames,self.frames[1:]))
+                self.last.update(upload_ms=self.upload, first_frame_ms=round((self.frames[0]-self.moved)*1000,2))
+                if gaps:
+                    self.last.update(frame_median_ms=round(gaps[len(gaps)//2]*1000,2),
+                                     frame_p95_ms=round(gaps[math.ceil(len(gaps)*.95)-1]*1000,2))
+        self.active = False
+        if self.watch is not None:
+            om.MMessage.removeCallback(self.watch)
+            self.watch = None
+        if self.window and shiboken6.isValid(self.window):
+            self.window.hide()
+        self.group = self.data = None
+
+    def cancel(self, reason=''):
+        active = self.active
+        self.stop()
+        if active:
+            self.last['cancelled'] = reason if isinstance(reason, str) and reason else 'interrupted'
+            self.owner.mover.stats.update(self.last)
+            diagnose('gpu_move', **self.owner.mover.stats)
+
+    def close(self):
+        self.cancel()
+        for obj in (self.window, self.menu):
+            if obj and shiboken6.isValid(obj):
+                obj.deleteLater()
+        self.window = self.menu = None
+
 
 class ViewInput(QObject):
-    def __init__(self, view, uv, panel=''):
+    def __init__(self, view, uv, panel='', mover=None):
         super().__init__()
         self.view = view
         self.panel = panel
@@ -1690,6 +3427,9 @@ class ViewInput(QObject):
         self.uv = uv
         self.marquee = ShellMarquee(self) if uv else None
         self.gpu = GPUView(view, panel) if uv else None
+        self.mover = mover if uv else None
+        self.gpu_move = GPUMove(self) if self.mover else None
+        self.multi = MultiMeshUV(self) if self.mover else None
         self.preview = None
         self.drag = B.NoButton
         self.pending = None
@@ -1751,6 +3491,9 @@ class ViewInput(QObject):
             self.clear_preview()
 
     def close(self):
+        if self.gpu_move:
+            self.multi.clear()
+            self.gpu_move.close()
         self.discard()
         if self.marquee:
             self.marquee.clear()
@@ -1786,6 +3529,8 @@ class ViewInput(QObject):
         if self.sending:
             return False
         kind = event.type()
+        if self.gpu_move and self.gpu_move.active:
+            return self.gpu_move.handle(event)
         if self.gpu and self.gpu.held:
             if kind in (E.Paint, E.MouseMove, E.MouseButtonPress):
                 self.gpu.check_camera()
@@ -1863,6 +3608,12 @@ class ViewInput(QObject):
             self.flush()  # Maya draws the new camera behind the preview.
             self.clear_preview()
             self.discard()
+            if self.mover:
+                if kind == E.MouseButtonPress:
+                    if self.mover.begin(view, self.panel, event, self.gpu_move):
+                        return True
+                elif kind == E.MouseButtonRelease and self.mover.saved:
+                    QTimer.singleShot(0, self.mover.released)  # After Maya has finished the move.
             if (kind == E.MouseButtonPress and event.modifiers() == K.AltModifier
                     and event.buttons() == event.button() and event.button() in
                     (B.LeftButton, B.MiddleButton, B.RightButton)):
@@ -2105,11 +3856,13 @@ class Views:
     def __init__(self):
         self.filters = {}
         self.popup = UVPopup()
-        self.stats = ShellStats()
+        self.index_cache = UVIndexCache()
+        self.stats = ShellStats(self.index_cache)
         self.moves = ToolkitMove()
         self.tree_key = TreeSelectionKey()
         self.smooth = SmoothCap()
         self.updates = Updates()
+        self.mover = ShellMove(self.index_cache)
         self.move_checked = False
         self.scan = QTimer()
         self.scan.timeout.connect(self.attach)
@@ -2125,6 +3878,10 @@ class Views:
                 self.filters.pop(w).close()
             elif self.filters[w].gpu:
                 self.filters[w].gpu.check_camera()
+                if self.filters[w].gpu_move:
+                    self.filters[w].gpu_move.attach_menu()
+                    self.filters[w].gpu_move.look.update()
+                    self.filters[w].multi.schedule()
         visible = set(cmds.getPanel(visiblePanels=True) or ())
         uvs = visible.intersection(cmds.getPanel(sty='polyTexturePlacementPanel') or ())
         models = visible.intersection(cmds.getPanel(type='modelPanel') or ())
@@ -2163,7 +3920,7 @@ class Views:
                     for w in stack.children():
                         if (w.isWidgetType() and w.isVisible() and w not in self.filters and
                                 w.metaObject().className() in ('QmayaGLWidget','QmayaDXWidget')):
-                            self.filters[w] = ViewInput(w, panel in uvs, panel)
+                            self.filters[w] = ViewInput(w, panel in uvs, panel, self.mover)
 
     def close(self):
         self.release()
@@ -2175,6 +3932,8 @@ class Views:
 
     def release(self):
         self.updates.close()
+        self.mover.close()
+        self.index_cache.clear()
         self.scan.stop()
         for w, f in self.filters.items():
             f.close()
