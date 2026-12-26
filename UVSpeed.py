@@ -1,4 +1,4 @@
-"""UVSpeed (formerly ViewFlow): Maya 2027 UV Shell marquee, GPU UV navigation, input coalescing, UV Toolkit shell counts and selection key, index-preserving nudge, smooth preview cap.
+"""UVSpeed (formerly ViewFlow): Maya 2027 UV Shell marquee, GPU UV navigation, input coalescing, UV Toolkit shell counts and selection key, index-preserving nudge.
 
 2.1: packed raw-array cache check, zero-copy float32/int32
 views, precomputed float64 edge deltas and one batched shell SAT pass for
@@ -18,6 +18,7 @@ viewFlowDisableShellStatsPolygon=1, viewFlowDisableMarqueeRebind=1, viewFlowDisa
 viewWNormalizeSelection=0 (the faster first Move of one large shell).
 Off by default: viewFlowDiagnostics=1 writes UVSpeed-diagnostics.jsonl to the temporary folder.
 2.6.0: UVSpeed menu > GPU Move (W + MMB), viewWGPUDrag=1.
+2.8.3: the smooth preview cap is gone; scenes keep their own smoothing.
 2.8.0: color-managed texture and UV display settings during GPU W.
 2.7.0: shared multi-mesh UV snapshot for plain Q clicks and GPU W.
 2.6.1: drag the W centre or U/V arrows with LMB in the same preview mode.
@@ -47,7 +48,7 @@ from PySide6.QtCore import QRectF, QPoint, QPointF, QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QWidget, QApplication, QMessageBox
 import shiboken6
 
-VERSION = '2.8.2'  # The release workflow and the updater look for this exact line.
+VERSION = '2.8.3'  # The release workflow and the updater look for this exact line.
 
 
 def maya_useNewAPI():
@@ -492,91 +493,6 @@ class TreeSelectionKey:
             # The file only defines procedures, so sourcing it restores them unchanged.
             mel.eval('source "' + self.original + '";')
         self.original = None
-
-
-class SmoothCap:
-    """Smooth Mesh Preview makes VP2's first draw of heavy scenes take minutes
-    (John Deere T5: 170 s at level 2, 51 s at level 1, 22 s with preview off).
-    After open/import: lower levels above LEVEL to LEVEL, hide the preview, then bring it back
-    in idle steps of about BUDGET faces so Maya stays usable meanwhile."""
-    LEVEL = 2
-    BUDGET = 40000
-    # One 1.1M-face mesh alone froze Maya for 11 s; such meshes keep the preview off.
-    SKIP = 500000
-
-    def __init__(self):
-        self.queue = []  # (MObjectHandle, displaySmoothMesh value), smallest meshes first
-        self.faces = {}  # MObjectHandle.hashCode() -> face count
-        S = om.MSceneMessage
-        self.ids = [S.addCallback(S.kAfterOpen, self.defer),
-                    S.addCallback(S.kAfterImport, self.defer),
-                    S.addCallback(S.kBeforeSave, self.finish),
-                    S.addCallback(S.kBeforeNew, self.drop),
-                    S.addCallback(S.kBeforeOpen, self.drop)]
-
-    def defer(self, *_):
-        found = []
-        skipped = 0
-        it = om.MItDependencyNodes(om.MFn.kMesh)
-        while not it.isDone():
-            obj = it.thisNode()
-            fn = om.MFnDependencyNode(obj)
-            shown = fn.findPlug('displaySmoothMesh', False)
-            # A locked or connected plug raises on write, which would strand meshes already hidden.
-            if shown.asInt() and shown.isFreeToChange() == om.MPlug.kFreeToChange:
-                # Plug writes skip the undo queue, so Undo cannot bring back the slow state.
-                level = fn.findPlug('smoothLevel', False)
-                if level.asInt() > self.LEVEL and level.isFreeToChange() == om.MPlug.kFreeToChange:
-                    level.setInt(self.LEVEL)
-                try:
-                    faces = om.MFnMesh(obj).numPolygons
-                except RuntimeError:
-                    faces = 0
-                if faces > self.SKIP:
-                    skipped += 1
-                else:
-                    found.append((faces, om.MObjectHandle(obj), shown.asInt()))
-                shown.setInt(0)
-            it.next()
-        found.sort(key=lambda f: f[0])
-        self.queue += [f[1:] for f in found]
-        self.faces.update((f[1].hashCode(), f[0]) for f in found)
-        if found:
-            om.MGlobal.displayInfo('UVSpeed: smooth preview level %d returns to %d meshes in the background' % (self.LEVEL, len(found)))
-            cmds.evalDeferred(self.step, lowestPriority=True)
-        if skipped:
-            om.MGlobal.displayWarning('UVSpeed: smooth preview left off on %d meshes over %d faces' % (skipped, self.SKIP))
-
-    def restore(self, limit=None):
-        done = 0
-        while self.queue and (limit is None or not done or done + self.faces.get(self.queue[0][0].hashCode(), 0) <= limit):
-            handle, value = self.queue.pop(0)
-            if handle.isValid():
-                om.MFnDependencyNode(handle.object()).findPlug('displaySmoothMesh', False).setInt(value)
-                done += self.faces.get(handle.hashCode(), 0)
-
-    def step(self):
-        if not self.queue:
-            return
-        self.restore(self.BUDGET)
-        cmds.refresh()
-        if self.queue:
-            cmds.evalDeferred(self.step, lowestPriority=True)
-        else:
-            om.MGlobal.displayInfo('UVSpeed: smooth preview restored')
-
-    def finish(self, *_):
-        # Saving mid-restore must not write meshes with the preview still off.
-        self.restore()
-
-    def drop(self, *_):
-        self.queue = []
-        self.faces = {}
-
-    def close(self):
-        om.MMessage.removeCallbacks(self.ids)
-        self.ids = []
-        self.restore()
 
 
 class ShellCountCommand(om.MPxCommand):
@@ -3860,7 +3776,6 @@ class Views:
         self.stats = ShellStats(self.index_cache)
         self.moves = ToolkitMove()
         self.tree_key = TreeSelectionKey()
-        self.smooth = SmoothCap()
         self.updates = Updates()
         self.mover = ShellMove(self.index_cache)
         self.move_checked = False
@@ -3928,7 +3843,6 @@ class Views:
         self.stats.close()
         self.moves.close()
         self.tree_key.close()
-        self.smooth.close()
 
     def release(self):
         self.updates.close()
@@ -3944,7 +3858,7 @@ class Views:
 
 def _exiting(*_):
     """Maya 2027 crashes in shiboken6 at exit while wrappers of its windows are alive."""
-    # Only the Qt part of close(): restoring smooth previews could redraw heavy meshes.
+    # Only the Qt part of close(): the rest ends with the process.
     if _instance is not None:
         _instance.release()
         QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
