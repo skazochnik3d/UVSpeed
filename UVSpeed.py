@@ -18,6 +18,8 @@ viewFlowDisableShellStatsPolygon=1, viewFlowDisableMarqueeRebind=1, viewFlowDisa
 viewWNormalizeSelection=0 (the faster first Move of one large shell).
 Off by default: viewFlowDiagnostics=1 writes UVSpeed-diagnostics.jsonl to the temporary folder.
 2.6.0: UVSpeed menu > GPU Move (W + MMB), viewWGPUDrag=1.
+2.8.4: no Q picks from an index that is being rebuilt, the index returns after an error by itself,
+an update never replaces a newer version and Maya sessions install one at a time.
 2.8.3: the smooth preview cap is gone; scenes keep their own smoothing.
 2.8.0: color-managed texture and UV display settings during GPU W.
 2.7.0: shared multi-mesh UV snapshot for plain Q clicks and GPU W.
@@ -34,7 +36,6 @@ import json
 import math
 import os
 import re
-import shutil
 import struct
 import sys
 import tempfile
@@ -48,7 +49,7 @@ from PySide6.QtCore import QRectF, QPoint, QPointF, QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QWidget, QApplication, QMessageBox
 import shiboken6
 
-VERSION = '2.8.3'  # The release workflow and the updater look for this exact line.
+VERSION = '2.8.4'  # The release workflow and the updater look for this exact line.
 
 
 def maya_useNewAPI():
@@ -1373,6 +1374,9 @@ class ShellIndex:
 
 class MultiMeshUV:
     """Idle-built UV snapshot shared by Q picking and the static W background."""
+    LIMIT = 4000000  # Face vertices and UVs of all meshes.
+    RETRY = 2, 60  # Seconds before the first retry after an error, and at most. The wait doubles.
+
     def __init__(self, owner):
         self.owner = owner
         self.timer = QTimer(owner)
@@ -1391,6 +1395,8 @@ class MultiMeshUV:
         self.last_error = ''
         self.ready = False
         self.failed = False
+        self.bad = None  # Number of the mesh behind the failure, None if it was not a mesh.
+        self.delay = self.retry = 0  # Seconds to wait after a failure, and when that ends.
         self.boxes = self.batch = None  # The meshes of the index joined into one, see combine().
         self.stale = False
         self.version = 0  # Changes with any indexed UV, so a drag can tell its snapshot is still current.
@@ -1433,15 +1439,24 @@ class MultiMeshUV:
                 if self.paths:
                     self.clear()
                 return
+            delay = self.RETRY[0]
             if len(self.paths) == h.length() and all(
                     h.getDagPath(i) == path for i,path in enumerate(self.paths)):
-                if self.dirty and not self.failed:
-                    self.timer.start(1)
-                return
+                if not self.failed:
+                    if self.dirty:
+                        self.timer.start(1)
+                    return
+                if perf_counter() < self.retry or QApplication.mouseButtons() != B.NoButton:
+                    return
+                delay = min(self.delay*2, self.RETRY[1])
+                if not self.repaired():
+                    self.delay, self.retry = delay, perf_counter()+delay
+                    return
             self.clear()
             self.last_error = ""
             self.paths = [h.getDagPath(i) for i in range(h.length())]
             self.cost = 0
+            self.delay = delay
             self.timer.start(1)
         except Exception as exc:
             self.last_error = str(exc)
@@ -1455,7 +1470,8 @@ class MultiMeshUV:
         return tuple(struct.pack('<%d%s' % (len(arr),fmt), *arr)
                      for arr,fmt in zip((*mesh.getUVs(),*mesh.getAssignedUVs()), 'ffii'))
 
-    def read(self, i, np):
+    def inspect(self, i):
+        """(path, mesh, cost) of a mesh that the index supports. Does not read its UVs."""
         path = om.MDagPath(self.paths[i])
         if path.node().hasFn(om.MFn.kTransform):
             if path.numberOfShapesDirectlyBelow() != 1:
@@ -1467,22 +1483,49 @@ class MultiMeshUV:
         mesh = om.MFnMesh(path)
         if mesh.isIntermediateObject or len(mesh.getUVSetNames()) != 1:
             raise ValueError('several UV sets on ' + path.partialPathName())
-        old = self.items[i] if i < len(self.items) else None
-        if old and (not old.path.isValid() or old.path != path):
-            raise ValueError('changed shape')
         cost = mesh.numFaceVertices + mesh.numUVs()
-        self.cost += cost - (old.cost if old else 0)
-        if self.cost > 4000000 or cost > 1000000:
+        if cost > 1000000:
             raise ValueError('too many UVs for the index at ' + path.partialPathName())
-        raw = self.raw(mesh)
-        if old and old.raw == raw:
-            return
+        return path, mesh, cost
+
+    @staticmethod
+    def arrays(path, mesh, raw, np):
         arrays = tuple(np.frombuffer(a, dtype=t) for a,t in zip(raw, ('f4','f4','i4','i4')))
         u,v,c,ids = arrays
         if (not len(c) or c.min()<3 or len(ids)!=mesh.numFaceVertices or not len(u)
                 or len(u)!=len(v) or ids.min()<0 or ids.max()>=len(u)
                 or not np.isfinite(u).all() or not np.isfinite(v).all()):
             raise ValueError('invalid UVs on ' + path.partialPathName())
+        return arrays
+
+    def repaired(self):
+        """Look at the mesh behind the failure alone: a full build is useless while it is still bad."""
+        i = self.bad
+        if i is None:
+            return True
+        try:
+            import numpy as np
+            path, mesh, cost = self.inspect(i)
+            self.arrays(path, mesh, self.raw(mesh), np)
+        except Exception as exc:
+            self.last_error = str(exc)
+            return False
+        # Over the common limit another mesh has to shrink, and its callback tells about that.
+        old = self.items[i].cost if i < len(self.items) else 0
+        return bool(self.dirty) or self.cost - old + cost <= self.LIMIT
+
+    def read(self, i, np):
+        path, mesh, cost = self.inspect(i)
+        old = self.items[i] if i < len(self.items) else None
+        if old and (not old.path.isValid() or old.path != path):
+            raise ValueError('changed shape')
+        total = self.cost + cost - (old.cost if old else 0)
+        if total > self.LIMIT:
+            raise ValueError('too many UVs for the index at ' + path.partialPathName())
+        raw = self.raw(mesh)
+        if old and old.raw == raw:
+            return
+        arrays = u,v,c,ids = self.arrays(path, mesh, raw, np)
         same = old is not None and raw[2:] == old.raw[2:] and len(raw[0]) == len(old.raw[0])
         if same:
             item = old.moved(u,v,raw)
@@ -1492,7 +1535,7 @@ class MultiMeshUV:
             item.labels = np.full(len(u),-1,np.int32)  # Shell of every UV, -1 for UVs no face uses.
             item.labels[ids] = item.shells
             item.pairs, item.rim = uv_edges(ids,item.nxt,item.labels,np)
-        item.cost = cost
+        item.cost, self.cost = cost, total
         a,b = u[ids],v[ids]
         item.boxes = np.column_stack([fn.reduceat(coords,item.starts) for coords in (a,b)
                                       for fn in (np.minimum,np.maximum)])
@@ -1544,6 +1587,7 @@ class MultiMeshUV:
         self.stale = False
 
     def step(self):
+        i = None
         try:
             import numpy as np
             if self.owner.gpu_move.active or QApplication.mouseButtons() != B.NoButton:
@@ -1556,22 +1600,26 @@ class MultiMeshUV:
                 if perf_counter()>end:
                     self.timer.start(1)
                     return
+            i = None
             if not self.ready or self.stale:
                 self.combine(np)
                 self.ready = True
+            self.delay = self.RETRY[0]
         except Exception as exc:
             self.last_error = str(exc)
             self.ready = False
-            self.failed = True
+            self.failed = True  # schedule() tries again later.
+            self.bad, self.retry = i, perf_counter()+self.delay
 
     def usable(self):
-        if not self.ready or option('viewFlowDisableMultiMesh'):
+        # Stale: the timer has read a mesh with other shells but not joined it, so the bounds are old.
+        if not self.ready or self.stale or option('viewFlowDisableMultiMesh'):
             return False
         if len(self.dirty)>8:
             return False
         if self.dirty:
             self.step_now()
-        return not self.dirty and self.matches(om.MGlobal.getHiliteList())
+        return not self.dirty and not self.stale and self.matches(om.MGlobal.getHiliteList())
 
     def step_now(self):
         import numpy as np
@@ -3722,18 +3770,52 @@ class Updates:
                 self.seen = self.key(release['version'])
         self.box.finished.connect(answered)
 
+    def replace(self, path, version, data):
+        """Install data unless the file is as new already. Returns the version it had."""
+        import msvcrt
+        # Every Maya session updates the same file. Closing the lock file, or a crash, frees the lock.
+        with open(path + '.lock', 'ab') as lock:
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except PermissionError:
+                raise RuntimeError('UVSpeed сейчас обновляет другой сеанс Maya. '
+                                   'Обновление будет предложено снова.') from None
+            with open(path, 'rb') as stream:
+                old = stream.read()
+            found = re.search(rb"^VERSION = '(\d+\.\d+\.\d+)'", old, re.MULTILINE)
+            if not found:
+                raise ValueError('не удалось определить версию файла ' + path)
+            installed = found[1].decode()
+            if self.key(installed) >= self.key(version):
+                return installed
+            made = []
+            try:
+                for content, target in ((old, path + '.bak'), (data, path)):
+                    handle, name = tempfile.mkstemp('.new', os.path.basename(path) + '.', os.path.dirname(path))
+                    made.append((name, target))
+                    with os.fdopen(handle, 'wb') as stream:
+                        stream.write(content)
+                for name, target in made:
+                    os.replace(name, target)
+            finally:
+                for name, _ in made:
+                    if os.path.exists(name):
+                        os.remove(name)
+            return installed
+
     def install(self, release, data):
+        version = release['version']
         try:
-            path = cmds.pluginInfo('UVSpeed', q=True, path=True)
-            with open(path + '.new', 'wb') as stream:
-                stream.write(data)
-            shutil.copy2(path, path + '.bak')
-            os.replace(path + '.new', path)
+            old = self.replace(cmds.pluginInfo('UVSpeed', q=True, path=True), version, data)
         except Exception as exc:
             self.failed(str(exc))
             return
-        self.seen = self.key(release['version'])
-        self.show('Версия %s установлена. Она заработает после перезапуска Maya.' % release['version'], 'OK')
+        if self.key(old) < self.key(version):
+            text = 'Версия %s установлена.' % version
+        else:
+            version, text = old, 'На диске уже есть версия %s.' % old
+        self.seen = self.key(version)
+        self.show(text + ' Она заработает после перезапуска Maya.', 'OK')
         self.box.finished.connect(self.dismiss)
 
     def failed(self, text):

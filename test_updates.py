@@ -37,14 +37,15 @@ class Now(uv.Updates):
 
 uv.om = Mock()
 good = b"\nVERSION = '99.0.0'\n"
+OLD = b"\nVERSION = '1.0.0'\n"
 folder = tempfile.mkdtemp()
 path = os.path.join(folder, 'UVSpeed.py')
 uv.cmds.pluginInfo = lambda *a, **k: path
 
 
-def fresh(read):
+def fresh(read, disk=OLD):
     with open(path, 'wb') as stream:
-        stream.write(b'old')
+        stream.write(disk)
     updates = Now()
     updates.read = read
     updates.tick()
@@ -64,14 +65,14 @@ assert u.box is None, 'the current version must not be offered'
 
 u = fresh(answers(good))
 u.box.buttons()[1].click()
-assert on_disk() == b'old' and u.box is None
+assert on_disk() == OLD and u.box is None
 u.tick()
 assert u.box is None, 'Later must hold until the next Maya start'
 
 u = fresh(answers(good))
 u.box.buttons()[0].click()
-assert on_disk() == good and open(path + '.bak', 'rb').read() == b'old'
-assert not os.path.exists(path + '.new') and 'перезапуска' in u.box.text()
+assert on_disk() == good and open(path + '.bak', 'rb').read() == OLD
+assert sorted(os.listdir(folder)) == ['UVSpeed.py', 'UVSpeed.py.bak', 'UVSpeed.py.lock'] and 'перезапуска' in u.box.text()
 u.tick()
 u.close()
 assert u.box is None
@@ -80,7 +81,13 @@ for bad in (answers(good, '0' * 64), answers(b"\nVERSION = '98.0.0'\n"),
             answers(good + b'def broken(')):
     u = fresh(bad)
     u.box.buttons()[0].click()
-    assert on_disk() == b'old' and 'не установлено' in u.box.text()
+    assert on_disk() == OLD and 'не установлено' in u.box.text()
+    u.close()
+
+for disk in (b'old', b"\nVERSION = '99.1.0'\n"):  # An unknown or a newer version on disk.
+    u = fresh(answers(good), disk)
+    u.box.buttons()[0].click()
+    assert on_disk() == disk and open(path + '.bak', 'rb').read() == OLD
     u.close()
 
 assert fresh(answers(good, 'none')).box is None, 'a release without SHA-256 must not be offered'
